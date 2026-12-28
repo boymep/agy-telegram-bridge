@@ -1,0 +1,49 @@
+{
+  "name": "agy-telegram-bridge",
+  "version": "0.1.0",
+  "description": "Zero-dependency two-way Telegram bridge CLI and library for AI coding agents",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/boymep/agy-telegram-bridge.git"
+  },
+  "homepage": "https://github.com/boymep/agy-telegram-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/boymep/agy-telegram-bridge/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "agy-telegram-bridge": "./bin/agy-telegram-bridge.mjs",
+    "agy-tg": "./bin/agy-telegram-bridge.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE",
+    ".env.example"
+  ],
+  "keywords": [
+    "telegram",
+    "telegram-bot",
+    "cli",
+    "ai-agent",
+    "antigravity",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini-cli",
+    "bridge"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check bin/agy-telegram-bridge.mjs && node --check src/env.js && node --check src/telegram.js && node --check src/transcribe.js && node --check src/cli.js && node --check src/index.js && node --check test/env.test.js && node --check test/cli-args.test.js && node --check test/telegram.test.js && node --check test/transcribe.test.js"
+  }
+}
