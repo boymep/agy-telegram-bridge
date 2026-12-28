@@ -2,5 +2,8 @@
 .env.local
 .agy-telegram-bridge/
 node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
 .DS_Store
 *.log

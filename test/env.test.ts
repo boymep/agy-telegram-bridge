@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseEnvContent, loadEnv, saveChatId } from '../src/env.js';
 
-function makeTempDir() {
+function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tg-env-'));
 }
 
@@ -50,7 +50,7 @@ describe('loadEnv', () => {
       fs.writeFileSync(
         path.join(dir, '.env'),
         'TELEGRAM_BOT_TOKEN=from_file\nTELEGRAM_CHAT_ID=111222\nGEMINI_API_KEY=from_file_key\n',
-        'utf8'
+        'utf8',
       );
 
       const env = loadEnv({
@@ -80,7 +80,7 @@ describe('loadEnv', () => {
 
       assert.throws(
         () => loadEnv({ cwd: dir, envFile: 'does-not-exist.env', baseEnv: {} }),
-        /Env file not found/
+        /Env file not found/,
       );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -106,7 +106,7 @@ describe('saveChatId', () => {
       fs.writeFileSync(
         envPath,
         '# Bot config\nTELEGRAM_BOT_TOKEN=TOKEN_ABC\nTELEGRAM_CHAT_ID=\nGEMINI_API_KEY=KEY_XYZ\n',
-        'utf8'
+        'utf8',
       );
 
       const written = saveChatId('5551234', { envPath });
@@ -115,7 +115,7 @@ describe('saveChatId', () => {
       const updated = fs.readFileSync(envPath, 'utf8');
       assert.equal(
         updated,
-        '# Bot config\nTELEGRAM_BOT_TOKEN=TOKEN_ABC\nTELEGRAM_CHAT_ID=5551234\nGEMINI_API_KEY=KEY_XYZ\n'
+        '# Bot config\nTELEGRAM_BOT_TOKEN=TOKEN_ABC\nTELEGRAM_CHAT_ID=5551234\nGEMINI_API_KEY=KEY_XYZ\n',
       );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

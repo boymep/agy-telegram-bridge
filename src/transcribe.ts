@@ -1,12 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type {
+  TranscribeAudioOptions,
+  TranscribeAudioResult,
+  TranscribeProviderOptions,
+  TranscribeProviderResult,
+} from './types.js';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_OPENAI_MODEL = 'whisper-1';
 export const DEFAULT_TRANSCRIBE_PROMPT =
   'Transcribe this voice message accurately and verbatim without any preamble, explanation, or commentary. Preserve the original spoken language(s).';
 
-const AUDIO_MIME_BY_EXT = {
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
   '.oga': 'audio/ogg',
   '.ogg': 'audio/ogg',
   '.mp3': 'audio/mpeg',
@@ -16,19 +22,27 @@ const AUDIO_MIME_BY_EXT = {
   '.webm': 'audio/webm',
 };
 
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string }>;
+    };
+  }>;
+}
+
+interface OpenAITranscriptionPayload {
+  text?: string;
+}
+
 /**
  * Detect an audio MIME type from a file extension, falling back when unknown.
- *
- * @param {string} filePath
- * @param {string} [fallback='audio/ogg']
- * @returns {string}
  */
-export function detectAudioMimeType(filePath, fallback = 'audio/ogg') {
+export function detectAudioMimeType(filePath: string, fallback = 'audio/ogg'): string {
   const ext = path.extname(String(filePath || '')).toLowerCase();
   return AUDIO_MIME_BY_EXT[ext] || fallback || 'audio/ogg';
 }
 
-function resolveFetch(fetchImpl) {
+function resolveFetch(fetchImpl?: typeof fetch): typeof fetch {
   const fn = fetchImpl || globalThis.fetch;
   if (typeof fn !== 'function') {
     throw new Error('Global fetch is unavailable. Node.js 20+ is required.');
@@ -39,16 +53,6 @@ function resolveFetch(fetchImpl) {
 /**
  * Transcribe an audio file via the Google Gemini generateContent API.
  * Sends the API key in the `x-goog-api-key` header rather than the URL query string.
- *
- * @param {{
- *   filePath: string,
- *   mimeType?: string,
- *   apiKey: string,
- *   model?: string,
- *   prompt?: string,
- *   fetchImpl?: typeof fetch
- * }} options
- * @returns {Promise<{ transcript: string, provider: 'gemini', model: string }>}
  */
 export async function transcribeWithGemini({
   filePath,
@@ -57,7 +61,7 @@ export async function transcribeWithGemini({
   model = DEFAULT_GEMINI_MODEL,
   prompt = DEFAULT_TRANSCRIBE_PROMPT,
   fetchImpl,
-}) {
+}: TranscribeProviderOptions): Promise<TranscribeProviderResult<'gemini'>> {
   if (!apiKey) {
     throw new Error('Missing GEMINI_API_KEY.');
   }
@@ -65,7 +69,7 @@ export async function transcribeWithGemini({
   const resolvedMime = mimeType || detectAudioMimeType(filePath);
   const audioB64 = fs.readFileSync(filePath).toString('base64');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
+    model,
   )}:generateContent`;
 
   const fn = resolveFetch(fetchImpl);
@@ -78,10 +82,7 @@ export async function transcribeWithGemini({
     body: JSON.stringify({
       contents: [
         {
-          parts: [
-            { inline_data: { mime_type: resolvedMime, data: audioB64 } },
-            { text: prompt },
-          ],
+          parts: [{ inline_data: { mime_type: resolvedMime, data: audioB64 } }, { text: prompt }],
         },
       ],
     }),
@@ -91,8 +92,9 @@ export async function transcribeWithGemini({
     throw new Error(`Gemini transcription failed with HTTP ${res.status}`);
   }
 
-  const data = await res.json();
-  const transcript = (data?.candidates?.[0]?.content?.parts || [])
+  const data = (await res.json()) as GeminiResponsePayload;
+  const parts = data?.candidates?.[0]?.content?.parts ?? [];
+  const transcript = parts
     .map((part) => part?.text || '')
     .join('')
     .trim();
@@ -102,16 +104,6 @@ export async function transcribeWithGemini({
 
 /**
  * Transcribe an audio file via the OpenAI Audio Transcriptions (Whisper) API.
- *
- * @param {{
- *   filePath: string,
- *   mimeType?: string,
- *   apiKey: string,
- *   model?: string,
- *   prompt?: string,
- *   fetchImpl?: typeof fetch
- * }} options
- * @returns {Promise<{ transcript: string, provider: 'openai', model: string }>}
  */
 export async function transcribeWithOpenAI({
   filePath,
@@ -120,7 +112,7 @@ export async function transcribeWithOpenAI({
   model = DEFAULT_OPENAI_MODEL,
   prompt,
   fetchImpl,
-}) {
+}: TranscribeProviderOptions): Promise<TranscribeProviderResult<'openai'>> {
   if (!apiKey) {
     throw new Error('Missing OPENAI_API_KEY.');
   }
@@ -147,7 +139,7 @@ export async function transcribeWithOpenAI({
     throw new Error(`OpenAI transcription failed with HTTP ${res.status}`);
   }
 
-  const data = await res.json();
+  const data = (await res.json()) as OpenAITranscriptionPayload;
   const transcript = String(data?.text || '').trim();
   return { transcript, provider: 'openai', model };
 }
@@ -156,18 +148,6 @@ export async function transcribeWithOpenAI({
  * Pluggable, non-throwing voice transcription helper.
  * Supports `STT_PROVIDER=auto|gemini|openai|none`.
  * Returns `{ transcript: '', provider: 'none' }` when unconfigured or on failure.
- *
- * @param {{
- *   filePath: string,
- *   mimeType?: string,
- *   env?: Record<string, string | undefined>,
- *   provider?: string,
- *   geminiModel?: string,
- *   openaiModel?: string,
- *   prompt?: string,
- *   fetchImpl?: typeof fetch
- * }} options
- * @returns {Promise<{ transcript: string, provider: 'gemini' | 'openai' | 'none', model?: string }>}
  */
 export async function transcribeAudio({
   filePath,
@@ -178,8 +158,10 @@ export async function transcribeAudio({
   openaiModel,
   prompt,
   fetchImpl,
-}) {
-  const mode = String(provider || env.STT_PROVIDER || 'auto').trim().toLowerCase();
+}: TranscribeAudioOptions): Promise<TranscribeAudioResult> {
+  const mode = String(provider || env.STT_PROVIDER || 'auto')
+    .trim()
+    .toLowerCase();
   if (mode === 'none' || mode === 'off' || mode === 'disabled') {
     return { transcript: '', provider: 'none' };
   }
@@ -189,13 +171,14 @@ export async function transcribeAudio({
   const oModel = openaiModel || env.STT_OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
   const explicitPrompt = typeof prompt === 'string' && prompt.trim() ? prompt.trim() : undefined;
 
-  const tryGemini = async () => {
-    if (!env.GEMINI_API_KEY) return null;
+  const tryGemini = async (): Promise<TranscribeProviderResult<'gemini'> | null> => {
+    const apiKey = env.GEMINI_API_KEY;
+    if (!apiKey) return null;
     try {
       const result = await transcribeWithGemini({
         filePath,
         mimeType: resolvedMime,
-        apiKey: env.GEMINI_API_KEY,
+        apiKey,
         model: gModel,
         prompt: explicitPrompt || DEFAULT_TRANSCRIBE_PROMPT,
         fetchImpl,
@@ -206,13 +189,14 @@ export async function transcribeAudio({
     }
   };
 
-  const tryOpenAI = async () => {
-    if (!env.OPENAI_API_KEY) return null;
+  const tryOpenAI = async (): Promise<TranscribeProviderResult<'openai'> | null> => {
+    const apiKey = env.OPENAI_API_KEY;
+    if (!apiKey) return null;
     try {
       const result = await transcribeWithOpenAI({
         filePath,
         mimeType: resolvedMime,
-        apiKey: env.OPENAI_API_KEY,
+        apiKey,
         model: oModel,
         prompt: explicitPrompt,
         fetchImpl,

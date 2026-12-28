@@ -1,51 +1,98 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnv, resolveEnvPath, saveChatId } from './env.js';
-import { createTelegramClient } from './telegram.js';
+import {
+  DEFAULT_WAIT_DEBOUNCE_MS,
+  DEFAULT_WAIT_MAX_WAIT_MS,
+  coalesceMessages,
+  createTelegramClient,
+} from './telegram.js';
 import { detectAudioMimeType, transcribeAudio } from './transcribe.js';
+import type { TelegramClient } from './telegram.js';
+import type {
+  BuildInlineKeyboardOptions,
+  EnvMap,
+  IncomingMessage,
+  ParsedCliOptions,
+  RunCliOptions,
+  TelegramInlineKeyboardButton,
+  TelegramInlineKeyboardMarkup,
+  TelegramParseMode,
+  TelegramSentMessage,
+  TelegramUpdate,
+  TranscribeAudioOptions,
+  TranscribeAudioResult,
+  WritableOutput,
+} from './types.js';
 
-const pkgPath = new URL('../package.json', import.meta.url);
-const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+function readPackageVersion(): string {
+  const candidates = [
+    new URL('../package.json', import.meta.url),
+    new URL('../../package.json', import.meta.url),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { version?: string };
+      if (typeof parsed.version === 'string') {
+        return parsed.version;
+      }
+    }
+  }
+  return '0.0.0';
+}
+
+const PKG_VERSION = readPackageVersion();
 
 export const DEFAULT_STATE_DIR = '.agy-telegram-bridge';
 export const DEFAULT_CALLBACK_ACK_TEXT = 'Received ✅';
 export const MAX_DRAIN_ITERATIONS = 50;
-
-const FATAL_TELEGRAM_CODES = new Set([401, 404, 409]);
-
-function isFatalTelegramError(err) {
-  return (
-    FATAL_TELEGRAM_CODES.has(err?.statusCode) ||
-    FATAL_TELEGRAM_CODES.has(err?.telegramCode)
-  );
-}
+export const EXIT_CODE_NEW_INBOX = 2;
 
 export class CliError extends Error {
-  constructor(message, exitCode = 1) {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode = 1) {
     super(message);
     this.name = 'CliError';
     this.exitCode = exitCode;
   }
 }
 
-export function getHelpText() {
-  return `agy-telegram-bridge v${pkg.version}
+export interface ProcessUpdatesOptions {
+  updates: TelegramUpdate[];
+  chatId: string | number;
+  client: TelegramClient;
+  inboxDir: string;
+  callbackAckText?: string | undefined;
+  env?: EnvMap | undefined;
+  transcribeFn?: ((options: TranscribeAudioOptions) => Promise<TranscribeAudioResult>) | undefined;
+  stderr?: WritableOutput | undefined;
+  onOffset?: ((nextOffset: number) => void) | undefined;
+}
+
+export interface ProcessUpdatesResult {
+  events: IncomingMessage[];
+  nextOffset: number | null;
+}
+
+export function getHelpText(): string {
+  return `agy-telegram-bridge v${PKG_VERSION}
 Zero-dependency two-way Telegram bridge CLI for AI coding agents.
 
 Usage:
   agy-tg --check
-  agy-tg --drain
-  agy-tg --wait [--timeout <sec>] [--callback-ack-text <text>]
-  agy-tg --text <message> [--html | --markdown] [buttons...]
-  agy-tg --file <path> [--html | --markdown] [buttons...]
-  agy-tg --photo <path> [--text <caption>] [--html | --markdown] [buttons...]
-  agy-tg --document <path> [--text <caption>] [--html | --markdown] [buttons...]
-  agy-tg --video <path> [--text <caption>] [--html | --markdown] [buttons...]
-  agy-tg --compare <leftImg> <rightImg> [--text <caption>] [--html | --markdown] [buttons...]
+  agy-tg --drain [--batch]
+  agy-tg --wait [--timeout <sec>] [--debounce <ms>] [--max-wait <ms>] [--batch] [--callback-ack-text <text>]
+  agy-tg --text <message> [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --file <path> [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --photo <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --document <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --video <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --compare <leftImg> <rightImg> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
 
 Modes:
   --check                     Verify bot token and auto-detect TELEGRAM_CHAT_ID
-  --drain                     Advance saved offset past pending updates
+  --drain                     Advance saved offset past pending updates (add --batch to output JSON batch)
   --wait                      Long-poll until a reply, photo, voice note, or callback arrives
 
 Content & Media:
@@ -65,6 +112,12 @@ Inline Buttons:
   --callback-data <data>      Inline callback payload (requires --callback-text)
   --buttons-file <json>       Load inline keyboard buttons from a JSON file
 
+Burst Coalescing & Inbox Guard:
+  --debounce <ms>             Sliding debounce window after first message in --wait (default: ${DEFAULT_WAIT_DEBOUNCE_MS}, 0 disables)
+  --max-wait <ms>             Hard cap from first message in --wait debounce window (default: ${DEFAULT_WAIT_MAX_WAIT_MS})
+  --batch                     Output a CoalescedBatch JSON object instead of a raw message array
+  --abort-if-inbox            Before sending, check pending updates; if any exist, print them and exit with code ${EXIT_CODE_NEW_INBOX}
+
 Options:
   --callback-ack-text <text>  Toast text sent on callback_query (default: "${DEFAULT_CALLBACK_ACK_TEXT}")
   --env-file <path>           Path to .env file (default: ./.env)
@@ -75,22 +128,43 @@ Options:
 `;
 }
 
-export function getVersion() {
-  return pkg.version;
+export function getVersion(): string {
+  return PKG_VERSION;
+}
+
+function resolveNonNegativeMs(
+  cliValue: number | undefined,
+  envValue: string | undefined,
+  defaultValue: number,
+  envVarName: string,
+): number {
+  if (cliValue !== undefined) {
+    return cliValue;
+  }
+  if (envValue !== undefined && envValue.trim() !== '') {
+    const parsed = Number(envValue);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new CliError(
+        `Invalid ${envVarName} value "${envValue}". Must be a non-negative number of milliseconds.`,
+      );
+    }
+    return parsed;
+  }
+  return defaultValue;
 }
 
 /**
  * Parse CLI arguments into a normalized options object.
- *
- * @param {string[]} argv
  */
-export function parseArgs(argv) {
-  const opts = {
+export function parseArgs(argv: string[]): ParsedCliOptions {
+  const opts: ParsedCliOptions = {
     help: false,
     version: false,
     check: false,
     drain: false,
     wait: false,
+    batch: false,
+    abortIfInbox: false,
     text: undefined,
     file: undefined,
     html: false,
@@ -108,21 +182,23 @@ export function parseArgs(argv) {
     envFile: undefined,
     stateDir: DEFAULT_STATE_DIR,
     timeout: undefined,
+    debounce: undefined,
+    maxWait: undefined,
   };
 
-  const requireNext = (flag, idx, { rejectEmpty = false } = {}) => {
+  const requireNext = (flag: string, idx: number, { rejectEmpty = false } = {}): string => {
     if (idx + 1 >= argv.length) {
       throw new CliError(`Missing value for ${flag}`);
     }
-    const val = argv[idx + 1];
-    if (rejectEmpty && (!val || !val.trim())) {
+    const val = argv[idx + 1] ?? '';
+    if (rejectEmpty && !val.trim()) {
       throw new CliError(`Empty value for ${flag}`);
     }
     return val;
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
+    const arg = argv[i] ?? '';
     switch (arg) {
       case '-h':
       case '--help':
@@ -140,6 +216,12 @@ export function parseArgs(argv) {
         break;
       case '--wait':
         opts.wait = true;
+        break;
+      case '--batch':
+        opts.batch = true;
+        break;
+      case '--abort-if-inbox':
+        opts.abortIfInbox = true;
         break;
       case '--html':
         opts.html = true;
@@ -171,17 +253,12 @@ export function parseArgs(argv) {
         if (i + 2 >= argv.length) {
           throw new CliError('--compare requires two image paths: --compare <leftImg> <rightImg>');
         }
-        const left = argv[i + 1];
-        const right = argv[i + 2];
-        if (
-          !left ||
-          !left.trim() ||
-          !right ||
-          !right.trim() ||
-          left.startsWith('--') ||
-          right.startsWith('--')
-        ) {
-          throw new CliError('--compare requires two non-empty image paths: --compare <leftImg> <rightImg>');
+        const left = argv[i + 1] ?? '';
+        const right = argv[i + 2] ?? '';
+        if (!left.trim() || !right.trim() || left.startsWith('--') || right.startsWith('--')) {
+          throw new CliError(
+            '--compare requires two non-empty image paths: --compare <leftImg> <rightImg>',
+          );
         }
         opts.compare = [left, right];
         i += 2;
@@ -221,11 +298,37 @@ export function parseArgs(argv) {
         break;
       case '--timeout': {
         const raw = requireNext(arg, i);
-        const seconds = Number(raw);
+        const seconds = raw.trim() === '' ? Number.NaN : Number(raw);
         if (!Number.isFinite(seconds) || seconds <= 0) {
-          throw new CliError(`Invalid --timeout value "${raw}". Must be a positive number of seconds.`);
+          throw new CliError(
+            `Invalid --timeout value "${raw}". Must be a positive number of seconds.`,
+          );
         }
         opts.timeout = seconds;
+        i += 1;
+        break;
+      }
+      case '--debounce': {
+        const raw = requireNext(arg, i);
+        const ms = raw.trim() === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(ms) || ms < 0) {
+          throw new CliError(
+            `Invalid --debounce value "${raw}". Must be a non-negative number of milliseconds.`,
+          );
+        }
+        opts.debounce = ms;
+        i += 1;
+        break;
+      }
+      case '--max-wait': {
+        const raw = requireNext(arg, i);
+        const ms = raw.trim() === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(ms) || ms < 0) {
+          throw new CliError(
+            `Invalid --max-wait value "${raw}". Must be a non-negative number of milliseconds.`,
+          );
+        }
+        opts.maxWait = ms;
         i += 1;
         break;
       }
@@ -238,7 +341,11 @@ export function parseArgs(argv) {
     return opts;
   }
 
-  const activeModes = [opts.check && '--check', opts.drain && '--drain', opts.wait && '--wait'].filter(Boolean);
+  const activeModes: string[] = [];
+  if (opts.check) activeModes.push('--check');
+  if (opts.drain) activeModes.push('--drain');
+  if (opts.wait) activeModes.push('--wait');
+
   if (activeModes.length > 1) {
     throw new CliError(`Cannot combine modes: ${activeModes.join(', ')}`);
   }
@@ -247,12 +354,12 @@ export function parseArgs(argv) {
     throw new CliError('Cannot combine --html and --markdown.');
   }
 
-  const mediaFlags = [
-    opts.photo && '--photo',
-    opts.document && '--document',
-    opts.video && '--video',
-    opts.compare && '--compare',
-  ].filter(Boolean);
+  const mediaFlags: string[] = [];
+  if (opts.photo) mediaFlags.push('--photo');
+  if (opts.document) mediaFlags.push('--document');
+  if (opts.video) mediaFlags.push('--video');
+  if (opts.compare) mediaFlags.push('--compare');
+
   if (mediaFlags.length > 1) {
     throw new CliError(`Cannot combine multiple media options: ${mediaFlags.join(', ')}`);
   }
@@ -285,22 +392,28 @@ export function parseArgs(argv) {
     throw new CliError(`Cannot combine ${activeModes[0]} with send options.`);
   }
 
+  if (opts.abortIfInbox && activeModes.length > 0) {
+    throw new CliError(`Cannot combine --abort-if-inbox with ${activeModes[0]}.`);
+  }
+
   if (activeModes.length === 0 && !hasSendPayload) {
     throw new CliError(
-      'Provide a mode (--check, --drain, --wait) or content (--text, --file, --photo, --document, --video, --compare). Run with --help for usage.'
+      'Provide a mode (--check, --drain, --wait) or content (--text, --file, --photo, --document, --video, --compare). Run with --help for usage.',
     );
   }
 
   return opts;
 }
 
-function normalizeButton(btn) {
-  if (!btn || typeof btn !== 'object' || !btn.text) return null;
-  if (btn.url) {
-    return { text: String(btn.text), url: String(btn.url) };
+function normalizeButton(btn: unknown): TelegramInlineKeyboardButton | null {
+  if (!btn || typeof btn !== 'object') return null;
+  const raw = btn as { text?: unknown; url?: unknown; callback_data?: unknown };
+  if (!raw.text) return null;
+  if (raw.url) {
+    return { text: String(raw.text), url: String(raw.url) };
   }
-  if (btn.callback_data) {
-    return { text: String(btn.text), callback_data: String(btn.callback_data) };
+  if (raw.callback_data) {
+    return { text: String(raw.text), callback_data: String(raw.callback_data) };
   }
   return null;
 }
@@ -316,24 +429,27 @@ export function buildInlineKeyboard({
   callbackText,
   callbackData,
   cwd = process.cwd(),
-}) {
+}: BuildInlineKeyboardOptions): TelegramInlineKeyboardMarkup | null {
   if (buttonsFile) {
     const absPath = path.resolve(cwd, buttonsFile);
-    let raw;
+    let raw: unknown;
     try {
       raw = JSON.parse(fs.readFileSync(absPath, 'utf8'));
-    } catch (err) {
-      throw new CliError(`Failed to read --buttons-file "${buttonsFile}": ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CliError(`Failed to read --buttons-file "${buttonsFile}": ${msg}`);
     }
 
     if (!Array.isArray(raw) || raw.length === 0) {
       throw new CliError(`--buttons-file "${buttonsFile}" must contain a non-empty JSON array.`);
     }
 
-    const rows = [];
+    const rows: TelegramInlineKeyboardButton[][] = [];
     for (const item of raw) {
       if (Array.isArray(item)) {
-        const row = item.map(normalizeButton).filter(Boolean);
+        const row = item
+          .map(normalizeButton)
+          .filter((b): b is TelegramInlineKeyboardButton => b !== null);
         if (row.length > 0) rows.push(row);
       } else {
         const btn = normalizeButton(item);
@@ -343,14 +459,14 @@ export function buildInlineKeyboard({
 
     if (rows.length === 0) {
       throw new CliError(
-        `--buttons-file "${buttonsFile}" contained no valid buttons (each button requires "text" and either "url" or "callback_data").`
+        `--buttons-file "${buttonsFile}" contained no valid buttons (each button requires "text" and either "url" or "callback_data").`,
       );
     }
 
     return { inline_keyboard: rows };
   }
 
-  const rows = [];
+  const rows: TelegramInlineKeyboardButton[][] = [];
   if (callbackText && callbackData) {
     rows.push([{ text: callbackText, callback_data: callbackData }]);
   }
@@ -361,14 +477,14 @@ export function buildInlineKeyboard({
   return rows.length > 0 ? { inline_keyboard: rows } : null;
 }
 
-export function loadOffset(stateDir) {
+export function loadOffset(stateDir: string): number {
   const offsetPath = path.join(stateDir, 'offset');
   if (!fs.existsSync(offsetPath)) return 0;
   const parsed = Number(fs.readFileSync(offsetPath, 'utf8').trim());
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-export function saveOffset(stateDir, offset) {
+export function saveOffset(stateDir: string, offset: number): void {
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, 'offset'), `${offset}\n`, 'utf8');
 }
@@ -387,9 +503,9 @@ export async function processUpdates({
   transcribeFn = transcribeAudio,
   stderr = process.stderr,
   onOffset,
-}) {
-  const events = [];
-  let nextOffset = null;
+}: ProcessUpdatesOptions): Promise<ProcessUpdatesResult> {
+  const events: IncomingMessage[] = [];
+  let nextOffset: number | null = null;
 
   for (const u of updates) {
     if (typeof u.update_id === 'number') {
@@ -408,7 +524,7 @@ export async function processUpdates({
         // Non-fatal: callback may have expired before ack
       }
 
-      if (cq.message?.message_id) {
+      if (cq.message?.message_id !== undefined) {
         try {
           await client.editMessageReplyMarkup({
             chatId,
@@ -444,7 +560,7 @@ export async function processUpdates({
     const largestPhoto =
       Array.isArray(msg.photo) && msg.photo.length > 0
         ? msg.photo[msg.photo.length - 1]
-        : null;
+        : undefined;
 
     if (largestPhoto?.file_id) {
       try {
@@ -454,10 +570,9 @@ export async function processUpdates({
           fileNamePrefix: `tg_${u.update_id}`,
           fallbackExt: '.jpg',
         });
-      } catch (err) {
-        stderr?.write(
-          `Warning: failed to download photo for update ${u.update_id}: ${err?.message || String(err)}\n`
-        );
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        stderr?.write(`Warning: failed to download photo for update ${u.update_id}: ${errMsg}\n`);
       }
     } else if (msg.document?.mime_type?.startsWith('image/') && msg.document.file_id) {
       try {
@@ -467,9 +582,10 @@ export async function processUpdates({
           fileNamePrefix: `tg_${u.update_id}`,
           fallbackExt: '.jpg',
         });
-      } catch (err) {
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         stderr?.write(
-          `Warning: failed to download image document for update ${u.update_id}: ${err?.message || String(err)}\n`
+          `Warning: failed to download image document for update ${u.update_id}: ${errMsg}\n`,
         );
       }
     }
@@ -477,7 +593,7 @@ export async function processUpdates({
     const audioObj =
       msg.voice ||
       msg.audio ||
-      (msg.document?.mime_type?.startsWith('audio/') ? msg.document : null);
+      (msg.document?.mime_type?.startsWith('audio/') ? msg.document : undefined);
 
     if (audioObj?.file_id) {
       isVoice = true;
@@ -490,7 +606,8 @@ export async function processUpdates({
           fallbackExt,
         });
         const detectedMime =
-          audioObj.mime_type || detectAudioMimeType(voicePath, msg.voice ? 'audio/ogg' : 'audio/mpeg');
+          audioObj.mime_type ||
+          detectAudioMimeType(voicePath, msg.voice ? 'audio/ogg' : 'audio/mpeg');
         const stt = await transcribeFn({
           filePath: voicePath,
           mimeType: detectedMime,
@@ -500,10 +617,9 @@ export async function processUpdates({
           text = text ? `${text}\n${stt.transcript}` : stt.transcript;
           transcriptionProvider = stt.provider || '';
         }
-      } catch (err) {
-        stderr?.write(
-          `Warning: failed to download audio for update ${u.update_id}: ${err?.message || String(err)}\n`
-        );
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        stderr?.write(`Warning: failed to download audio for update ${u.update_id}: ${errMsg}\n`);
       }
     }
 
@@ -512,7 +628,7 @@ export async function processUpdates({
         type: 'message',
         date: new Date((msg.date || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
         from: msg.from?.username || msg.from?.first_name || 'user',
-        ...(isVoice ? { isVoice: true } : {}),
+        ...(isVoice ? { isVoice: true as const } : {}),
         ...(text ? { text } : {}),
         ...(photoPath ? { photoPath } : {}),
         ...(voicePath ? { voicePath } : {}),
@@ -524,19 +640,76 @@ export async function processUpdates({
   return { events, nextOffset };
 }
 
+function redactTokenText(text: string, token?: string): string {
+  if (!text || !token) return text;
+  return text.split(token).join('[REDACTED]');
+}
+
+async function drainRawUpdates(
+  client: TelegramClient,
+  initialOffset: number,
+  allowedUpdates?: string[],
+  stderr?: WritableOutput,
+  token?: string,
+): Promise<{ updates: TelegramUpdate[]; nextOffset: number }> {
+  let currentOffset = initialOffset;
+  const collected: TelegramUpdate[] = [];
+
+  for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
+    const signal =
+      typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15_000) : undefined;
+    let updates: TelegramUpdate[];
+    try {
+      updates = await client.getUpdates({
+        offset: currentOffset,
+        timeout: 0,
+        ...(allowedUpdates ? { allowedUpdates } : {}),
+        signal,
+      });
+    } catch (err: unknown) {
+      if (collected.length > 0) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeMsg = redactTokenText(rawMsg, token);
+        stderr?.write(
+          `Warning: drain interrupted after ${collected.length} update(s) (${safeMsg}); returning partial batch.\n`,
+        );
+        return { updates: collected, nextOffset: currentOffset };
+      }
+      throw err;
+    }
+    if (!Array.isArray(updates) || updates.length === 0) {
+      break;
+    }
+    collected.push(...updates);
+    const last = updates[updates.length - 1];
+    if (last && typeof last.update_id === 'number') {
+      currentOffset = last.update_id + 1;
+    }
+  }
+
+  return { updates: collected, nextOffset: currentOffset };
+}
+
+function formatInboxOutput(events: IncomingMessage[], asBatch: boolean): string {
+  const payload = asBatch ? coalesceMessages(events) : events;
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
 /**
  * Execute the CLI command and return a process exit code.
  */
 export async function runCli(
-  argv,
+  argv: string[],
   {
     cwd = process.cwd(),
     baseEnv = process.env,
     stdout = process.stdout,
     stderr = process.stderr,
     fetchImpl,
-  } = {}
-) {
+    now,
+    sleep,
+  }: RunCliOptions = {},
+): Promise<number> {
   const opts = parseArgs(argv);
 
   if (opts.help) {
@@ -563,7 +736,7 @@ export async function runCli(
 
   if (opts.check) {
     const me = await client.getMe();
-    stdout.write(`Bot: @${me.username} (${me.first_name})\n`);
+    stdout.write(`Bot: @${me.username ?? ''} (${me.first_name})\n`);
 
     let chatId = env.TELEGRAM_CHAT_ID;
     if (chatId) {
@@ -575,29 +748,82 @@ export async function runCli(
     if (detected) {
       chatId = detected.chatId;
       const saved = saveChatId(chatId, { envPath });
-      stdout.write(
-        `Detected${saved ? ' & saved' : ''} chat_id: ${chatId} (${detected.from})\n`
-      );
+      stdout.write(`Detected${saved ? ' & saved' : ''} chat_id: ${chatId} (${detected.from})\n`);
     } else {
       stdout.write(
-        `No chat_id yet. Send /start to https://t.me/${me.username} and re-run --check.\n`
+        `No chat_id yet. Send /start to https://t.me/${me.username ?? ''} and re-run --check.\n`,
       );
     }
     return 0;
   }
 
   if (opts.drain) {
+    if (opts.batch) {
+      const chatId = env.TELEGRAM_CHAT_ID;
+      if (!chatId) {
+        throw new CliError(
+          'Missing TELEGRAM_CHAT_ID. Run --check after sending /start to your bot.',
+        );
+      }
+
+      const initialOffset = loadOffset(stateDir);
+      const { updates, nextOffset } = await drainRawUpdates(
+        client,
+        initialOffset,
+        ['message', 'callback_query'],
+        stderr,
+        token,
+      );
+
+      const { events } = await processUpdates({
+        updates,
+        chatId,
+        client,
+        inboxDir,
+        callbackAckText: opts.callbackAckText,
+        env,
+        stderr,
+        transcribeFn: (args) => transcribeAudio({ ...args, fetchImpl }),
+        onOffset: (next) => saveOffset(stateDir, next),
+      });
+
+      if (nextOffset > initialOffset) {
+        saveOffset(stateDir, nextOffset);
+      }
+
+      stdout.write(formatInboxOutput(events, true));
+      return 0;
+    }
+
     let currentOffset = loadOffset(stateDir);
     let totalDrained = 0;
 
     for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
-      const updates = await client.getUpdates({ offset: currentOffset, timeout: 0 });
+      const signal =
+        typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15_000) : undefined;
+      let updates: TelegramUpdate[];
+      try {
+        updates = await client.getUpdates({ offset: currentOffset, timeout: 0, signal });
+      } catch (err: unknown) {
+        if (totalDrained > 0) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = redactTokenText(rawMsg, token);
+          stderr.write(
+            `Warning: drain interrupted after ${totalDrained} update(s) (${safeMsg}); offset=${currentOffset}.\n`,
+          );
+          break;
+        }
+        throw err;
+      }
       if (!Array.isArray(updates) || updates.length === 0) {
         break;
       }
       totalDrained += updates.length;
-      currentOffset = updates[updates.length - 1].update_id + 1;
-      saveOffset(stateDir, currentOffset);
+      const last = updates[updates.length - 1];
+      if (last && typeof last.update_id === 'number') {
+        currentOffset = last.update_id + 1;
+        saveOffset(stateDir, currentOffset);
+      }
     }
 
     if (totalDrained > 0) {
@@ -614,78 +840,88 @@ export async function runCli(
       throw new CliError('Missing TELEGRAM_CHAT_ID. Run --check after sending /start to your bot.');
     }
 
+    const debounceMs = resolveNonNegativeMs(
+      opts.debounce,
+      env.TG_WAIT_DEBOUNCE_MS,
+      DEFAULT_WAIT_DEBOUNCE_MS,
+      'TG_WAIT_DEBOUNCE_MS',
+    );
+    const maxWaitMs = resolveNonNegativeMs(
+      opts.maxWait,
+      env.TG_WAIT_MAX_WAIT_MS,
+      DEFAULT_WAIT_MAX_WAIT_MS,
+      'TG_WAIT_MAX_WAIT_MS',
+    );
+
+    const clock = now ?? (() => Date.now());
     let offset = loadOffset(stateDir);
-    const deadline = opts.timeout ? Date.now() + opts.timeout * 1000 : null;
-    let consecutiveErrors = 0;
+    const deadline = opts.timeout !== undefined ? clock() + opts.timeout * 1000 : null;
 
     while (true) {
-      if (deadline !== null && Date.now() >= deadline) {
+      let remainingTimeoutMs: number | undefined;
+      if (deadline !== null) {
+        const rem = deadline - clock();
+        if (rem <= 0) {
+          stderr.write(`Timed out after ${opts.timeout}s waiting for updates.\n`);
+          return 124;
+        }
+        remainingTimeoutMs = rem;
+      }
+
+      const waitResult = await client.waitForUpdates({
+        offset,
+        chatId,
+        timeoutMs: remainingTimeoutMs,
+        debounceMs,
+        maxWaitMs,
+        allowedUpdates: ['message', 'callback_query'],
+        onOffset: (next) => {
+          offset = next;
+          saveOffset(stateDir, next);
+        },
+        onError: (err, retryInMs) => {
+          stderr.write(
+            `Warning: getUpdates failed (${err.message || String(err)}); retrying in ${retryInMs}ms...\n`,
+          );
+        },
+        stderr,
+        now,
+        sleep,
+      });
+
+      if (waitResult.timedOut) {
+        if (waitResult.nextOffset > offset) {
+          offset = waitResult.nextOffset;
+          saveOffset(stateDir, offset);
+        }
         stderr.write(`Timed out after ${opts.timeout}s waiting for updates.\n`);
         return 124;
       }
 
-      const pollTimeout =
-        deadline !== null
-          ? Math.max(1, Math.min(50, Math.ceil((deadline - Date.now()) / 1000)))
-          : 50;
+      const { events, nextOffset: processedOffset } = await processUpdates({
+        updates: waitResult.updates,
+        chatId,
+        client,
+        inboxDir,
+        callbackAckText: opts.callbackAckText,
+        env,
+        stderr,
+        transcribeFn: (args) => transcribeAudio({ ...args, fetchImpl }),
+        onOffset: (next) => {
+          offset = next;
+          saveOffset(stateDir, next);
+        },
+      });
 
-      try {
-        const signal =
-          typeof AbortSignal?.timeout === 'function'
-            ? AbortSignal.timeout((pollTimeout + 15) * 1000)
-            : undefined;
+      const finalOffset = Math.max(offset, processedOffset ?? 0, waitResult.nextOffset);
+      if (finalOffset > offset) {
+        offset = finalOffset;
+        saveOffset(stateDir, offset);
+      }
 
-        const updates = await client.getUpdates({
-          offset,
-          timeout: pollTimeout,
-          allowedUpdates: ['message', 'callback_query'],
-          signal,
-        });
-        consecutiveErrors = 0;
-
-        const { events, nextOffset } = await processUpdates({
-          updates,
-          chatId,
-          client,
-          inboxDir,
-          callbackAckText: opts.callbackAckText,
-          env,
-          stderr,
-          transcribeFn: (args) => transcribeAudio({ ...args, fetchImpl }),
-          onOffset: (next) => {
-            offset = next;
-            saveOffset(stateDir, next);
-          },
-        });
-
-        if (nextOffset !== null) {
-          offset = nextOffset;
-        }
-
-        if (events.length > 0) {
-          stdout.write(`${JSON.stringify(events, null, 2)}\n`);
-          return 0;
-        }
-      } catch (err) {
-        if (isFatalTelegramError(err)) {
-          throw err;
-        }
-
-        consecutiveErrors += 1;
-        const backoffMs = Math.min(15000, 1000 * 2 ** (consecutiveErrors - 1));
-        const remaining = deadline !== null ? deadline - Date.now() : backoffMs;
-        if (remaining <= 0) {
-          stderr.write(`Timed out after ${opts.timeout}s waiting for updates.\n`);
-          return 124;
-        }
-
-        stderr.write(
-          `Warning: getUpdates failed (${err?.message || String(err)}); retrying in ${Math.min(
-            backoffMs,
-            remaining
-          )}ms...\n`
-        );
-        await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remaining)));
+      if (events.length > 0) {
+        stdout.write(formatInboxOutput(events, opts.batch));
+        return 0;
       }
     }
   }
@@ -703,6 +939,41 @@ export async function runCli(
     throw new CliError('Missing TELEGRAM_CHAT_ID. Send /start to the bot and run --check first.');
   }
 
+  // Pre-send inbox guard: abort and return new messages if user sent anything while we were working
+  if (opts.abortIfInbox) {
+    const initialOffset = loadOffset(stateDir);
+    const { updates, nextOffset } = await drainRawUpdates(
+      client,
+      initialOffset,
+      ['message', 'callback_query'],
+      stderr,
+      token,
+    );
+
+    if (updates.length > 0) {
+      const { events } = await processUpdates({
+        updates,
+        chatId,
+        client,
+        inboxDir,
+        callbackAckText: opts.callbackAckText,
+        env,
+        stderr,
+        transcribeFn: (args) => transcribeAudio({ ...args, fetchImpl }),
+        onOffset: (next) => saveOffset(stateDir, next),
+      });
+
+      if (nextOffset > initialOffset) {
+        saveOffset(stateDir, nextOffset);
+      }
+
+      if (events.length > 0) {
+        stdout.write(formatInboxOutput(events, opts.batch));
+        return EXIT_CODE_NEW_INBOX;
+      }
+    }
+  }
+
   const text =
     opts.text !== undefined
       ? opts.text
@@ -710,7 +981,11 @@ export async function runCli(
         ? fs.readFileSync(path.resolve(cwd, opts.file), 'utf8')
         : '';
 
-  const parseMode = opts.html ? 'HTML' : opts.markdown ? 'MarkdownV2' : undefined;
+  const parseMode: TelegramParseMode | undefined = opts.html
+    ? 'HTML'
+    : opts.markdown
+      ? 'MarkdownV2'
+      : undefined;
   const replyMarkup = buildInlineKeyboard({
     buttonsFile: opts.buttonsFile,
     buttonText: opts.buttonText,
@@ -721,7 +996,10 @@ export async function runCli(
   });
 
   if (opts.compare) {
-    const [leftImg, rightImg] = opts.compare.map((p) => path.resolve(cwd, p));
+    const [leftImg, rightImg] = [
+      path.resolve(cwd, opts.compare[0]),
+      path.resolve(cwd, opts.compare[1]),
+    ];
     const { mediaMessages, actionMessage } = await client.sendComparison({
       chatId,
       leftPath: leftImg,
@@ -731,17 +1009,18 @@ export async function runCli(
       replyMarkup,
     });
     const firstMsg = Array.isArray(mediaMessages) ? mediaMessages[0] : mediaMessages;
+    const firstId = firstMsg?.message_id ?? 0;
     if (actionMessage) {
       stdout.write(
-        `Sent album=${firstMsg.message_id} + action_message_id=${actionMessage.message_id} to chat_id=${chatId}\n`
+        `Sent album=${firstId} + action_message_id=${actionMessage.message_id} to chat_id=${chatId}\n`,
       );
     } else {
-      stdout.write(`Sent album=${firstMsg.message_id} to chat_id=${chatId}\n`);
+      stdout.write(`Sent album=${firstId} to chat_id=${chatId}\n`);
     }
     return 0;
   }
 
-  let sent;
+  let sent: TelegramSentMessage;
   if (opts.photo) {
     sent = await client.sendPhoto({
       chatId,

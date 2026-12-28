@@ -1,15 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { EnvMap, LoadEnvOptions, ResolveEnvPathOptions, SaveChatIdOptions } from './types.js';
 
 /**
  * Parse a .env file string into a key-value map.
  * Supports comments (#), optional `export ` prefix, single/double quotes, and inline comments.
- *
- * @param {string} content
- * @returns {Record<string, string>}
  */
-export function parseEnvContent(content) {
-  const result = {};
+export function parseEnvContent(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
   if (!content) return result;
 
   for (const rawLine of String(content).split(/\r?\n/)) {
@@ -23,14 +21,14 @@ export function parseEnvContent(content) {
     const key = line.slice(0, eqIdx).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
 
-    let rawVal = line.slice(eqIdx + 1).trim();
+    const rawVal = line.slice(eqIdx + 1).trim();
     let value = '';
 
     if (rawVal.startsWith('"')) {
       let escaped = false;
       let closed = false;
       for (let i = 1; i < rawVal.length; i += 1) {
-        const ch = rawVal[i];
+        const ch = rawVal[i] ?? '';
         if (escaped) {
           if (ch === 'n') value += '\n';
           else if (ch === 'r') value += '\r';
@@ -65,23 +63,24 @@ export function parseEnvContent(content) {
 
 /**
  * Resolve the path to the active .env file.
- *
- * @param {{ envFile?: string, cwd?: string }} [options]
- * @returns {string}
  */
-export function resolveEnvPath({ envFile, cwd = process.cwd() } = {}) {
+export function resolveEnvPath({
+  envFile,
+  cwd = process.cwd(),
+}: ResolveEnvPathOptions = {}): string {
   return envFile ? path.resolve(cwd, envFile) : path.join(cwd, '.env');
 }
 
 /**
  * Load environment variables by merging `baseEnv` (higher precedence) with a `.env` file.
  * Throws if an explicit `envFile` path is provided and does not exist.
- *
- * @param {{ envFile?: string, cwd?: string, baseEnv?: Record<string, string | undefined> }} [options]
- * @returns {Record<string, string | undefined>}
  */
-export function loadEnv({ envFile, cwd = process.cwd(), baseEnv = process.env } = {}) {
-  const env = { ...baseEnv };
+export function loadEnv({
+  envFile,
+  cwd = process.cwd(),
+  baseEnv = process.env,
+}: LoadEnvOptions = {}): EnvMap {
+  const env: EnvMap = { ...baseEnv };
   const targetPath = resolveEnvPath({ envFile, cwd });
 
   if (!fs.existsSync(targetPath)) {
@@ -103,18 +102,13 @@ export function loadEnv({ envFile, cwd = process.cwd(), baseEnv = process.env } 
 
 /**
  * Update or append `TELEGRAM_CHAT_ID` in a `.env` file without clobbering other keys or comments.
- *
- * @param {string | number} chatId
- * @param {{ envFile?: string, envPath?: string, cwd?: string, createIfMissing?: boolean }} [options]
- * @returns {boolean} True if the file was written, false if skipped because it does not exist.
+ * Returns true if the file was written, false if skipped because it does not exist.
  */
 export function saveChatId(
-  chatId,
-  { envFile, envPath, cwd = process.cwd(), createIfMissing = false } = {}
-) {
-  const targetPath = envPath
-    ? path.resolve(cwd, envPath)
-    : resolveEnvPath({ envFile, cwd });
+  chatId: string | number,
+  { envFile, envPath, cwd = process.cwd(), createIfMissing = false }: SaveChatIdOptions = {},
+): boolean {
+  const targetPath = envPath ? path.resolve(cwd, envPath) : resolveEnvPath({ envFile, cwd });
 
   const normalizedId = String(chatId ?? '').trim();
   if (!normalizedId) return false;
@@ -136,9 +130,12 @@ export function saveChatId(
   const eol = content.includes('\r\n') ? '\r\n' : '\n';
   const linePattern = /^([ \t]*(?:export[ \t]+)?TELEGRAM_CHAT_ID=).*$/m;
 
-  let next;
+  let next: string;
   if (linePattern.test(content)) {
-    next = content.replace(linePattern, (_, prefix) => `${prefix}${normalizedId}`);
+    next = content.replace(
+      linePattern,
+      (_match: string, prefix: string) => `${prefix}${normalizedId}`,
+    );
   } else if (content.length === 0) {
     next = `TELEGRAM_CHAT_ID=${normalizedId}${eol}`;
   } else {

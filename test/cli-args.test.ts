@@ -11,7 +11,7 @@ import {
   DEFAULT_STATE_DIR,
 } from '../src/cli.js';
 
-function makeTempDir() {
+function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tg-cli-'));
 }
 
@@ -43,11 +43,16 @@ describe('parseArgs', () => {
     assert.equal(opts.callbackData, 'approve:42');
   });
 
-  it('parses --wait with --timeout, --state-dir, --env-file, and --callback-ack-text', () => {
+  it('parses --wait with --timeout, --debounce, --max-wait, --batch, --state-dir, --env-file, and --callback-ack-text', () => {
     const opts = parseArgs([
       '--wait',
       '--timeout',
       '90',
+      '--debounce',
+      '3000',
+      '--max-wait',
+      '15000',
+      '--batch',
       '--state-dir',
       './custom-state',
       '--env-file',
@@ -58,14 +63,32 @@ describe('parseArgs', () => {
 
     assert.equal(opts.wait, true);
     assert.equal(opts.timeout, 90);
+    assert.equal(opts.debounce, 3000);
+    assert.equal(opts.maxWait, 15000);
+    assert.equal(opts.batch, true);
     assert.equal(opts.stateDir, './custom-state');
     assert.equal(opts.envFile, './prod.env');
     assert.equal(opts.callbackAckText, 'Got it!');
   });
 
+  it('allows --debounce 0, --max-wait 0, and --abort-if-inbox with outbound flags', () => {
+    const waitOpts = parseArgs(['--wait', '--debounce', '0', '--max-wait', '0']);
+    assert.equal(waitOpts.debounce, 0);
+    assert.equal(waitOpts.maxWait, 0);
+
+    const sendOpts = parseArgs(['--text', 'Hello', '--abort-if-inbox', '--batch']);
+    assert.equal(sendOpts.abortIfInbox, true);
+    assert.equal(sendOpts.batch, true);
+    assert.equal(sendOpts.text, 'Hello');
+  });
+
   it('uses default callback ack text when not overridden', () => {
     const opts = parseArgs(['--wait']);
     assert.equal(opts.callbackAckText, DEFAULT_CALLBACK_ACK_TEXT);
+    assert.equal(opts.batch, false);
+    assert.equal(opts.abortIfInbox, false);
+    assert.equal(opts.debounce, undefined);
+    assert.equal(opts.maxWait, undefined);
   });
 
   it('allows --help and --version without other flags', () => {
@@ -75,24 +98,60 @@ describe('parseArgs', () => {
     assert.equal(parseArgs(['-v']).version, true);
   });
 
-  it('throws CliError on validation failures', () => {
+  it('throws CliError on validation failures including --debounce, --max-wait, and --abort-if-inbox', () => {
     assert.throws(() => parseArgs([]), CliError);
     assert.throws(() => parseArgs(['--unknown-flag']), CliError);
     assert.throws(() => parseArgs(['--text']), /Missing value for --text/);
     assert.throws(() => parseArgs(['--compare', 'only-one.png']), /--compare requires two/);
     assert.throws(
       () => parseArgs(['--compare', 'only-one.png', '--text', 'hi']),
-      /--compare requires two/
+      /--compare requires two/,
     );
-    assert.throws(() => parseArgs(['--text', 'hi', '--html', '--markdown']), /Cannot combine --html/);
+    assert.throws(
+      () => parseArgs(['--text', 'hi', '--html', '--markdown']),
+      /Cannot combine --html/,
+    );
     assert.throws(() => parseArgs(['--photo', 'a.jpg', '--video', 'b.mp4']), /multiple media/);
     assert.throws(() => parseArgs(['--check', '--wait']), /Cannot combine modes/);
     assert.throws(() => parseArgs(['--wait', '--text', 'hi']), /Cannot combine --wait/);
     assert.throws(() => parseArgs(['--text', 'hi', '--file', 'msg.txt']), /Cannot combine --text/);
-    assert.throws(() => parseArgs(['--text', 'hi', '--button-text', 'Open']), /must be provided together/);
-    assert.throws(() => parseArgs(['--text', 'hi', '--callback-data', 'ok']), /must be provided together/);
+    assert.throws(
+      () => parseArgs(['--text', 'hi', '--button-text', 'Open']),
+      /must be provided together/,
+    );
+    assert.throws(
+      () => parseArgs(['--text', 'hi', '--callback-data', 'ok']),
+      /must be provided together/,
+    );
     assert.throws(() => parseArgs(['--wait', '--timeout', '-5']), /Invalid --timeout/);
     assert.throws(() => parseArgs(['--wait', '--timeout', 'abc']), /Invalid --timeout/);
+
+    // New burst coalescing / inbox guard validations
+    assert.throws(() => parseArgs(['--wait', '--debounce', '-1']), /Invalid --debounce/);
+    assert.throws(() => parseArgs(['--wait', '--debounce', 'abc']), /Invalid --debounce/);
+    assert.throws(() => parseArgs(['--wait', '--debounce', 'NaN']), /Invalid --debounce/);
+    assert.throws(() => parseArgs(['--wait', '--debounce', 'Infinity']), /Invalid --debounce/);
+    assert.throws(() => parseArgs(['--wait', '--debounce', '']), /Invalid --debounce/);
+    assert.throws(() => parseArgs(['--wait', '--debounce']), /Missing value for --debounce/);
+
+    assert.throws(() => parseArgs(['--wait', '--max-wait', '-100']), /Invalid --max-wait/);
+    assert.throws(() => parseArgs(['--wait', '--max-wait', 'xyz']), /Invalid --max-wait/);
+    assert.throws(() => parseArgs(['--wait', '--max-wait', 'Infinity']), /Invalid --max-wait/);
+    assert.throws(() => parseArgs(['--wait', '--max-wait', '   ']), /Invalid --max-wait/);
+    assert.throws(() => parseArgs(['--wait', '--max-wait']), /Missing value for --max-wait/);
+
+    assert.throws(
+      () => parseArgs(['--wait', '--abort-if-inbox']),
+      /Cannot combine --abort-if-inbox/,
+    );
+    assert.throws(
+      () => parseArgs(['--drain', '--abort-if-inbox']),
+      /Cannot combine --abort-if-inbox/,
+    );
+    assert.throws(
+      () => parseArgs(['--check', '--abort-if-inbox']),
+      /Cannot combine --abort-if-inbox/,
+    );
   });
 
   it('rejects empty string values and conflicting --buttons-file combinations', () => {
@@ -125,7 +184,7 @@ describe('parseArgs', () => {
           '--button-url',
           'https://example.com',
         ]),
-      /Cannot combine --buttons-file/
+      /Cannot combine --buttons-file/,
     );
     assert.throws(
       () =>
@@ -139,7 +198,7 @@ describe('parseArgs', () => {
           '--callback-data',
           'ok',
         ]),
-      /Cannot combine --buttons-file/
+      /Cannot combine --buttons-file/,
     );
   });
 });
@@ -155,7 +214,7 @@ describe('buildInlineKeyboard', () => {
           { text: 'Approve', callback_data: 'approve:1' },
           { text: 'Open PR', url: 'https://example.com/pr/1' },
         ]),
-        'utf8'
+        'utf8',
       );
 
       const markup = buildInlineKeyboard({ buttonsFile: 'buttons.json', cwd: dir });
@@ -183,7 +242,7 @@ describe('buildInlineKeyboard', () => {
           ],
           [{ text: 'Docs', url: 'https://example.com/docs' }],
         ]),
-        'utf8'
+        'utf8',
       );
 
       const markup = buildInlineKeyboard({ buttonsFile: file, cwd: dir });
