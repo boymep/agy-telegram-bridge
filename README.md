@@ -222,6 +222,8 @@ Example `CoalescedBatch` JSON output (`--batch`):
 
 Without `--batch`, `--wait` outputs the raw JSON array of `messages` directly (100% backwards-compatible). Pass `--debounce 0` to exit immediately after the very first batch without waiting for follow-up messages.
 
+When the user replies to a previous message in Telegram (or highlights a partial quote), the incoming event also includes `messageId` and a `replyTo` object (`messageId`, `from`, `date`, `text`, `mediaType`, `fileName`, `quote`), and `combinedText` prefixes a compact tag such as `[reply to #684 reel_105.mp4]` or `[reply to #684: "quoted snippet"]`.
+
 **Guard an outbound reply against mid-flight user messages:**
 
 ```bash
@@ -360,11 +362,11 @@ const { transcript, provider } = await transcribeAudio({
 Exported symbols:
 
 - Environment: `parseEnvContent`, `resolveEnvPath`, `loadEnv`, `saveChatId`
-- Telegram client & coalescing: `TelegramClient`, `createTelegramClient`, `waitForUpdates`, `coalesceMessages`, `isRelevantUpdate`, `isFatalTelegramError`, `TELEGRAM_API_BASE`, `DEFAULT_WAIT_DEBOUNCE_MS`, `DEFAULT_WAIT_MAX_WAIT_MS`, `FATAL_TELEGRAM_CODES`
+- Telegram client & coalescing: `TelegramClient`, `createTelegramClient`, `waitForUpdates`, `coalesceMessages`, `extractReplyContext`, `isRelevantUpdate`, `isFatalTelegramError`, `TELEGRAM_API_BASE`, `DEFAULT_WAIT_DEBOUNCE_MS`, `DEFAULT_WAIT_MAX_WAIT_MS`, `FATAL_TELEGRAM_CODES`
 - Typing heartbeat: `CHAT_ACTIONS`, `isChatAction`, `isFatalTypingError`, `startTypingHeartbeat`, `stopTypingHeartbeat`, `createTypingController`, `readTypingState`, `writeTypingStateAtomic`, `removeTypingStateIfTokenMatches`, `resolveTypingWorkerPath`, `DEFAULT_TYPING_ACTION`, `DEFAULT_TYPING_TIMEOUT_SEC`, `MIN_TYPING_TIMEOUT_SEC`, `MAX_TYPING_TIMEOUT_SEC`, `DEFAULT_TYPING_INTERVAL_MS`
 - Transcription: `transcribeAudio`, `transcribeWithGemini`, `transcribeWithOpenAI`, `detectAudioMimeType`, `DEFAULT_GEMINI_MODEL`, `DEFAULT_OPENAI_MODEL`, `DEFAULT_TRANSCRIBE_PROMPT`
 - CLI helpers: `parseArgs`, `buildInlineKeyboard`, `processUpdates`, `runCli`, `loadOffset`, `saveOffset`, `CliError`, `EXIT_CODE_NEW_INBOX`, `DEFAULT_STATE_DIR`, `DEFAULT_CALLBACK_ACK_TEXT`, `MAX_DRAIN_ITERATIONS`, `getHelpText`, `getVersion`
-- Types: `ChatAction`, `TypingStateFile`, `TypingController`, `StartTypingHeartbeatOptions`, `StartTypingHeartbeatResult`, `StopTypingHeartbeatOptions`, `StopTypingHeartbeatResult`, `IncomingMessage`, `IncomingTextOrMediaEvent`, `IncomingCallbackEvent`, `CoalescedBatch`, `WaitForUpdatesOptions`, `WaitForUpdatesResult`, `TelegramClientOptions`, `TelegramUpdate`, `TelegramMessage`, `TelegramInlineKeyboardMarkup`, `ParsedCliOptions`, `RunCliOptions`, and more.
+- Types: `ChatAction`, `TypingStateFile`, `TypingController`, `StartTypingHeartbeatOptions`, `StartTypingHeartbeatResult`, `StopTypingHeartbeatOptions`, `StopTypingHeartbeatResult`, `ReplyContext`, `ReplyMediaType`, `IncomingMessage`, `IncomingTextOrMediaEvent`, `IncomingCallbackEvent`, `CoalescedBatch`, `WaitForUpdatesOptions`, `WaitForUpdatesResult`, `TelegramClientOptions`, `TelegramUpdate`, `TelegramMessage`, `TelegramInlineKeyboardMarkup`, `ParsedCliOptions`, `RunCliOptions`, and more.
 
 ## Security Notes
 

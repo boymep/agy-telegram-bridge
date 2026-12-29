@@ -158,6 +158,32 @@ export interface TelegramDocument {
   file_size?: number;
 }
 
+export interface TelegramVideo {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+export interface TelegramAnimation {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+export interface TelegramTextQuote {
+  text?: string;
+}
+
 export interface TelegramMessage {
   message_id?: number;
   date?: number;
@@ -166,9 +192,13 @@ export interface TelegramMessage {
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
+  video?: TelegramVideo;
   voice?: TelegramVoice;
   audio?: TelegramAudio;
   document?: TelegramDocument;
+  animation?: TelegramAnimation;
+  reply_to_message?: TelegramMessage;
+  quote?: TelegramTextQuote;
 }
 
 export interface TelegramCallbackQuery {
@@ -312,15 +342,29 @@ export interface WaitForUpdatesResult {
   timedOut: boolean;
 }
 
+export type ReplyMediaType = 'photo' | 'video' | 'document' | 'voice' | 'audio' | 'animation';
+
+export interface ReplyContext {
+  messageId: number;
+  from?: string;
+  date?: string;
+  text?: string;
+  fileName?: string;
+  mediaType?: ReplyMediaType;
+  quote?: string;
+}
+
 export interface IncomingTextOrMediaEvent {
   type: 'message';
   date: string;
   from: string;
+  messageId?: number;
   isVoice?: true;
   text?: string;
   photoPath?: string;
   voicePath?: string;
   transcriptionProvider?: string;
+  replyTo?: ReplyContext;
 }
 
 export interface IncomingCallbackEvent {

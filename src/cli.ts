@@ -6,6 +6,7 @@ import {
   DEFAULT_WAIT_MAX_WAIT_MS,
   coalesceMessages,
   createTelegramClient,
+  extractReplyContext,
 } from './telegram.js';
 import { detectAudioMimeType, transcribeAudio } from './transcribe.js';
 import {
@@ -749,15 +750,18 @@ export async function processUpdates({
     }
 
     if (text || photoPath || voicePath) {
+      const replyTo = extractReplyContext(msg);
       events.push({
         type: 'message',
         date: new Date((msg.date || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
         from: msg.from?.username || msg.from?.first_name || 'user',
+        ...(typeof msg.message_id === 'number' ? { messageId: msg.message_id } : {}),
         ...(isVoice ? { isVoice: true as const } : {}),
         ...(text ? { text } : {}),
         ...(photoPath ? { photoPath } : {}),
         ...(voicePath ? { voicePath } : {}),
         ...(transcriptionProvider ? { transcriptionProvider } : {}),
+        ...(replyTo ? { replyTo } : {}),
       });
     }
   }

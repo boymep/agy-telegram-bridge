@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { coalesceMessages, createTelegramClient, waitForUpdates } from '../src/telegram.js';
+import {
+  coalesceMessages,
+  createTelegramClient,
+  extractReplyContext,
+  waitForUpdates,
+} from '../src/telegram.js';
 import { CliError, EXIT_CODE_NEW_INBOX, loadOffset, processUpdates, runCli } from '../src/cli.js';
 import type {
   CoalescedBatch,
@@ -382,6 +387,149 @@ describe('processUpdates (getUpdates handling)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('extracts messageId and replyTo context for text, document/video caption, and quoted replies', async () => {
+    const dir = makeTempDir();
+    try {
+      const client = createTelegramClient({ token: 'TEST_TOKEN' });
+      const updates: TelegramUpdate[] = [
+        // Reply to a plain text message
+        {
+          update_id: 31,
+          message: {
+            message_id: 701,
+            date: 1700000200,
+            chat: { id: 42000 },
+            from: { username: 'developer' },
+            text: 'Agreed, let us ship this',
+            reply_to_message: {
+              message_id: 680,
+              date: 1700000100,
+              from: { username: 'bot_helper', first_name: 'Helper' },
+              text: 'Ready to deploy build #42 to production?',
+            },
+          },
+        },
+        // Reply to a document (video file) with caption and file_name
+        {
+          update_id: 32,
+          message: {
+            message_id: 702,
+            date: 1700000210,
+            chat: { id: 42000 },
+            from: { username: 'developer' },
+            text: 'Trim the last 3 seconds',
+            reply_to_message: {
+              message_id: 684,
+              date: 1700000150,
+              from: { first_name: 'RenderBot' },
+              caption: 'Exported cut v2',
+              document: {
+                file_id: 'doc_video_105',
+                file_name: 'reel_105.mp4',
+                mime_type: 'video/mp4',
+              },
+            },
+          },
+        },
+        // Reply with a highlighted Telegram partial quote
+        {
+          update_id: 33,
+          message: {
+            message_id: 703,
+            date: 1700000220,
+            chat: { id: 42000 },
+            from: { username: 'developer' },
+            text: 'Use 3000ms here instead',
+            reply_to_message: {
+              message_id: 690,
+              date: 1700000180,
+              from: { username: 'bot_helper' },
+              text: 'Default debounce is 2500ms and max-wait is 12000ms.',
+            },
+            quote: {
+              text: 'debounce is 2500ms',
+            },
+          },
+        },
+      ];
+
+      const { events } = await processUpdates({
+        updates,
+        chatId: '42000',
+        client,
+        inboxDir: path.join(dir, 'inbox'),
+      });
+
+      assert.equal(events.length, 3);
+
+      const ev0 = events[0];
+      assert.ok(ev0 && ev0.type === 'message');
+      assert.equal(ev0.messageId, 701);
+      assert.deepEqual(ev0.replyTo, {
+        messageId: 680,
+        from: 'bot_helper',
+        date: new Date(1700000100 * 1000).toISOString(),
+        text: 'Ready to deploy build #42 to production?',
+      });
+
+      const ev1 = events[1];
+      assert.ok(ev1 && ev1.type === 'message');
+      assert.equal(ev1.messageId, 702);
+      assert.deepEqual(ev1.replyTo, {
+        messageId: 684,
+        from: 'RenderBot',
+        date: new Date(1700000150 * 1000).toISOString(),
+        text: 'Exported cut v2',
+        mediaType: 'document',
+        fileName: 'reel_105.mp4',
+      });
+
+      const ev2 = events[2];
+      assert.ok(ev2 && ev2.type === 'message');
+      assert.equal(ev2.messageId, 703);
+      assert.deepEqual(ev2.replyTo, {
+        messageId: 690,
+        from: 'bot_helper',
+        date: new Date(1700000180 * 1000).toISOString(),
+        text: 'Default debounce is 2500ms and max-wait is 12000ms.',
+        quote: 'debounce is 2500ms',
+      });
+
+      // Verify extractReplyContext covers video, photo, voice, audio, animation, and non-reply messages
+      assert.equal(extractReplyContext({ message_id: 1, text: 'no reply' }), undefined);
+      assert.deepEqual(
+        extractReplyContext({
+          reply_to_message: {
+            message_id: 10,
+            video: { file_id: 'v1', file_name: 'demo.mp4', mime_type: 'video/mp4' },
+          },
+        }),
+        { messageId: 10, mediaType: 'video', fileName: 'demo.mp4' },
+      );
+      assert.deepEqual(
+        extractReplyContext({
+          reply_to_message: {
+            message_id: 11,
+            animation: { file_id: 'a1', file_name: 'loop.gif' },
+            document: { file_id: 'a1', file_name: 'loop.gif' },
+          },
+        }),
+        { messageId: 11, mediaType: 'animation', fileName: 'loop.gif' },
+      );
+      assert.deepEqual(
+        extractReplyContext({
+          reply_to_message: {
+            message_id: 12,
+            photo: [{ file_id: 'p1' }],
+          },
+        }),
+        { messageId: 12, mediaType: 'photo' },
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('TelegramClient security & resilience', () => {
@@ -550,6 +698,81 @@ describe('coalesceMessages', () => {
     assert.deepEqual(batch.voicePaths, ['/tmp/inbox/tg_3.ogg']);
     assert.deepEqual(batch.callbackData, ['ui:revise']);
     assert.deepEqual(batch.messages, events);
+  });
+
+  it('prefixes compact reply annotations in combinedText while preserving replyTo and keeping non-reply lines unchanged', () => {
+    const longOriginal =
+      'This is a very long previous message that definitely exceeds sixty characters in total length.';
+    const events: IncomingMessage[] = [
+      {
+        type: 'message',
+        date: '2026-01-15T10:00:00.000Z',
+        from: 'maintainer',
+        messageId: 700,
+        text: 'Normal follow-up without reply',
+      },
+      {
+        type: 'message',
+        date: '2026-01-15T10:00:01.000Z',
+        from: 'maintainer',
+        messageId: 701,
+        text: 'Use this cut',
+        replyTo: {
+          messageId: 684,
+          mediaType: 'document',
+          fileName: 'reel_105.mp4',
+        },
+      },
+      {
+        type: 'message',
+        date: '2026-01-15T10:00:02.000Z',
+        from: 'maintainer',
+        messageId: 702,
+        text: 'Please shorten it',
+        replyTo: {
+          messageId: 685,
+          text: longOriginal,
+        },
+      },
+      {
+        type: 'message',
+        date: '2026-01-15T10:00:03.000Z',
+        from: 'maintainer',
+        messageId: 703,
+        text: 'Change to 3000ms',
+        replyTo: {
+          messageId: 690,
+          text: 'Default debounce is 2500ms and max-wait is 12000ms.',
+          quote: 'debounce is 2500ms',
+        },
+      },
+      {
+        type: 'message',
+        date: '2026-01-15T10:00:04.000Z',
+        from: 'maintainer',
+        messageId: 704,
+        photoPath: '/tmp/inbox/tg_704.jpg',
+        replyTo: {
+          messageId: 691,
+          mediaType: 'photo',
+        },
+      },
+    ];
+
+    const batch = coalesceMessages(events);
+    assert.equal(batch.count, 5);
+    assert.deepEqual(batch.messages, events);
+    assert.deepEqual(batch.photoPaths, ['/tmp/inbox/tg_704.jpg']);
+    assert.equal(
+      batch.combinedText,
+      [
+        'Normal follow-up without reply',
+        '[reply to #684 reel_105.mp4] Use this cut',
+        `[reply to #685: "${longOriginal.slice(0, 60)}..."] Please shorten it`,
+        '[reply to #690: "debounce is 2500ms"] Change to 3000ms',
+        '[reply to #691 photo]',
+      ].join('\n'),
+    );
   });
 });
 

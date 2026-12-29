@@ -10,6 +10,8 @@ import type {
   EditMessageReplyMarkupOptions,
   GetUpdatesOptions,
   IncomingMessage,
+  ReplyContext,
+  ReplyMediaType,
   SendComparisonOptions,
   SendComparisonResult,
   SendMediaGroupOptions,
@@ -19,6 +21,7 @@ import type {
   TelegramBotUser,
   TelegramClientOptions,
   TelegramFile,
+  TelegramMessage,
   TelegramParseMode,
   TelegramSentMessage,
   TelegramUpdate,
@@ -108,6 +111,82 @@ export function isRelevantUpdate(update: TelegramUpdate, chatId?: string | numbe
 }
 
 /**
+ * Extract structured reply context from an incoming Telegram message's `reply_to_message` and optional `quote`.
+ */
+export function extractReplyContext(msg: TelegramMessage): ReplyContext | undefined {
+  const reply = msg.reply_to_message;
+  if (!reply || typeof reply.message_id !== 'number') {
+    return undefined;
+  }
+
+  const context: ReplyContext = {
+    messageId: reply.message_id,
+  };
+
+  const from = reply.from?.username || reply.from?.first_name;
+  if (from) {
+    context.from = from;
+  }
+
+  if (typeof reply.date === 'number' && Number.isFinite(reply.date)) {
+    context.date = new Date(reply.date * 1000).toISOString();
+  }
+
+  const text = reply.text || reply.caption;
+  if (text) {
+    context.text = text;
+  }
+
+  let mediaType: ReplyMediaType | undefined;
+  if (Array.isArray(reply.photo) && reply.photo.length > 0) {
+    mediaType = 'photo';
+  } else if (reply.video) {
+    mediaType = 'video';
+  } else if (reply.animation) {
+    mediaType = 'animation';
+  } else if (reply.voice) {
+    mediaType = 'voice';
+  } else if (reply.audio) {
+    mediaType = 'audio';
+  } else if (reply.document) {
+    mediaType = 'document';
+  }
+  if (mediaType) {
+    context.mediaType = mediaType;
+  }
+
+  const fileName =
+    reply.document?.file_name ||
+    reply.video?.file_name ||
+    reply.audio?.file_name ||
+    reply.animation?.file_name;
+  if (fileName) {
+    context.fileName = fileName;
+  }
+
+  const quote = msg.quote?.text;
+  if (quote) {
+    context.quote = quote;
+  }
+
+  return context;
+}
+
+function formatReplyTag(replyTo: ReplyContext): string {
+  const rawSnippet = replyTo.quote || replyTo.text;
+  const normalized = rawSnippet ? rawSnippet.replace(/\s+/g, ' ').trim() : '';
+  const snippet = normalized.length > 60 ? `${normalized.slice(0, 60)}...` : normalized;
+
+  const target = replyTo.fileName
+    ? `#${replyTo.messageId} ${replyTo.fileName}`
+    : !snippet && replyTo.mediaType
+      ? `#${replyTo.messageId} ${replyTo.mediaType}`
+      : `#${replyTo.messageId}`;
+
+  return snippet ? `[reply to ${target}: "${snippet}"]` : `[reply to ${target}]`;
+}
+
+/**
  * Coalesce a chronological list of processed incoming events into a single summary batch.
  */
 export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
@@ -144,8 +223,11 @@ export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
       continue;
     }
 
-    if (typeof item.text === 'string' && item.text.trim().length > 0) {
-      texts.push(item.text);
+    const hasText = typeof item.text === 'string' && item.text.trim().length > 0;
+    if (hasText && item.text !== undefined) {
+      texts.push(item.replyTo ? `${formatReplyTag(item.replyTo)} ${item.text}` : item.text);
+    } else if (item.replyTo) {
+      texts.push(formatReplyTag(item.replyTo));
     }
     if (item.photoPath) {
       photoPaths.push(item.photoPath);
