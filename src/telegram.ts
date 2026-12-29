@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {
   AnswerCallbackQueryOptions,
   ApiRequestOptions,
+  ChatAction,
   CoalescedBatch,
   DetectedChat,
   DownloadFileOptions,
@@ -508,6 +509,21 @@ export class TelegramClient {
 
     onOffset?.(currentOffset);
     return { updates: collected, nextOffset: currentOffset, timedOut: false };
+  }
+
+  sendChatAction(
+    chatId: string | number,
+    action: ChatAction = 'typing',
+    options: ApiRequestOptions = {},
+  ): Promise<boolean> {
+    return this.apiRequest<boolean>(
+      'sendChatAction',
+      {
+        chat_id: chatId,
+        action,
+      },
+      options,
+    );
   }
 
   async sendMessage({

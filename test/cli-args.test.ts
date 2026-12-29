@@ -201,6 +201,104 @@ describe('parseArgs', () => {
       /Cannot combine --buttons-file/,
     );
   });
+
+  it('parses typing flags (--typing, --stop-typing, --typing-once, --typing-action, --typing-timeout, --auto-typing, --no-auto-typing, --keep-typing)', () => {
+    const typingOpts = parseArgs([
+      '--typing',
+      '--typing-action',
+      'upload_document',
+      '--typing-timeout',
+      '300',
+    ]);
+    assert.equal(typingOpts.typing, true);
+    assert.equal(typingOpts.stopTyping, false);
+    assert.equal(typingOpts.typingOnce, false);
+    assert.equal(typingOpts.typingAction, 'upload_document');
+    assert.equal(typingOpts.typingTimeoutSec, 300);
+
+    const onceWithTyping = parseArgs(['--typing', '--typing-once', '--typing-action', 'typing']);
+    assert.equal(onceWithTyping.typing, true);
+    assert.equal(onceWithTyping.typingOnce, true);
+
+    const onceStandalone = parseArgs(['--typing-once']);
+    assert.equal(onceStandalone.typingOnce, true);
+    assert.equal(onceStandalone.typingAction, 'typing');
+
+    const stopOpts = parseArgs(['--stop-typing']);
+    assert.equal(stopOpts.stopTyping, true);
+
+    const waitAuto = parseArgs([
+      '--wait',
+      '--auto-typing',
+      '--typing-action',
+      'record_voice',
+      '--typing-timeout',
+      '60',
+    ]);
+    assert.equal(waitAuto.wait, true);
+    assert.equal(waitAuto.autoTyping, true);
+    assert.equal(waitAuto.typingAction, 'record_voice');
+    assert.equal(waitAuto.typingTimeoutSec, 60);
+
+    const waitNoAuto = parseArgs(['--wait', '--no-auto-typing']);
+    assert.equal(waitNoAuto.autoTyping, false);
+
+    const keepTypingSend = parseArgs([
+      '--text',
+      'Still working...',
+      '--keep-typing',
+      '--typing-timeout',
+      '180',
+    ]);
+    assert.equal(keepTypingSend.keepTyping, true);
+    assert.equal(keepTypingSend.typingTimeoutSec, 180);
+  });
+
+  it('rejects invalid typing flag values and incompatible typing flag combinations', () => {
+    assert.throws(
+      () => parseArgs(['--typing', '--typing-action', 'invalid_action']),
+      /Invalid --typing-action/,
+    );
+    assert.throws(() => parseArgs(['--typing', '--typing-action', '']), /Empty value/);
+    assert.throws(
+      () => parseArgs(['--typing', '--typing-action']),
+      /Missing value for --typing-action/,
+    );
+
+    for (const badTimeout of ['4', '1801', '0', '-5', 'abc', 'NaN', 'Infinity', '']) {
+      assert.throws(
+        () => parseArgs(['--typing', '--typing-timeout', badTimeout]),
+        /Invalid --typing-timeout/,
+      );
+    }
+    assert.throws(
+      () => parseArgs(['--typing', '--typing-timeout']),
+      /Missing value for --typing-timeout/,
+    );
+
+    assert.throws(
+      () => parseArgs(['--wait', '--auto-typing', '--no-auto-typing']),
+      /Cannot combine --auto-typing and --no-auto-typing/,
+    );
+    assert.throws(() => parseArgs(['--typing', '--stop-typing']), /Cannot combine modes/);
+    assert.throws(() => parseArgs(['--typing', '--wait']), /Cannot combine modes/);
+    assert.throws(() => parseArgs(['--typing', '--text', 'hi']), /Cannot combine --typing/);
+    assert.throws(
+      () => parseArgs(['--stop-typing', '--text', 'hi']),
+      /Cannot combine --stop-typing/,
+    );
+    assert.throws(() => parseArgs(['--typing-once', '--wait']), /Cannot combine modes/);
+    assert.throws(
+      () => parseArgs(['--typing-once', '--text', 'hi']),
+      /Cannot combine --typing-once/,
+    );
+    assert.throws(() => parseArgs(['--wait', '--keep-typing']), /Cannot combine --keep-typing/);
+    assert.throws(() => parseArgs(['--typing', '--keep-typing']), /Cannot combine --keep-typing/);
+    assert.throws(
+      () => parseArgs(['--stop-typing', '--keep-typing']),
+      /Cannot combine --keep-typing/,
+    );
+  });
 });
 
 describe('buildInlineKeyboard', () => {

@@ -30,6 +30,36 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('TelegramClient', () => {
+  it('sendChatAction posts chat_id and action (defaulting to typing) and forwards AbortSignal', async () => {
+    const calls: Array<{
+      url: string;
+      body: Record<string, unknown>;
+      signal: AbortSignal | null | undefined;
+    }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        signal: init?.signal,
+      });
+      return jsonResponse({ ok: true, result: true });
+    }) as typeof fetch;
+
+    const client = createTelegramClient({ token: 'TEST_TOKEN' });
+    const ac = new AbortController();
+    assert.equal(await client.sendChatAction('42000'), true);
+    assert.equal(
+      await client.sendChatAction(42000, 'upload_document', { signal: ac.signal }),
+      true,
+    );
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.url, 'https://api.telegram.org/botTEST_TOKEN/sendChatAction');
+    assert.deepEqual(calls[0]?.body, { chat_id: '42000', action: 'typing' });
+    assert.deepEqual(calls[1]?.body, { chat_id: 42000, action: 'upload_document' });
+    assert.equal(calls[1]?.signal, ac.signal);
+  });
+
   it('sendMessage posts JSON payload and retries without parse_mode on entity parse errors', async () => {
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {

@@ -10,6 +10,7 @@ Send progress updates, screenshots, side-by-side image comparisons, documents, v
 - **Strict TypeScript support**: Ships compiled ESM (`dist/*.js`) with full `.d.ts` type declarations and source maps.
 - **Two-way workflow**: Push notifications (`--text`, `--photo`, `--document`, `--video`, `--compare`) and block until human feedback arrives (`--wait`).
 - **Burst message coalescing**: Sliding debounce window (`--debounce`, `--max-wait`) collects rapid multi-message user bursts (e.g. 3 follow-up texts + a screenshot) into a single turn, with optional `--batch` JSON output (`coalesceMessages`).
+- **"Typing..." indicator (`sendChatAction`)**: Show Telegram's native `typing...` status while the agent thinks—automatically via `--wait --auto-typing` (or `TELEGRAM_AUTO_TYPING=1`) with auto-stop on send/wait, or explicitly via `--typing` / `--typing-once` / `--stop-typing` and `--keep-typing` for intermediate updates.
 - **Pre-send inbox guard (`--abort-if-inbox`)**: Before sending an outbound message, drains pending user messages; if the user sent new instructions while the agent was working, aborts the send, prints the new messages to stdout, and exits with code `2`.
 - **Interactive approval buttons**: Single URL/callback buttons via flags or multi-row inline keyboards via `--buttons-file <json>`. Automatically acknowledges button clicks and clears inline keyboards after selection.
 - **Side-by-side comparisons**: `--compare <leftImg> <rightImg>` sends a 2-photo Telegram media group followed by an optional caption and action buttons.
@@ -69,11 +70,13 @@ Both `agy-telegram-bridge` and the short alias `agy-tg` run the same CLI.
 
 ### Modes
 
-| Flag      | Description                                                                                                                                                           |
-| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--check` | Verify `TELEGRAM_BOT_TOKEN` via `getMe` and auto-detect/save `TELEGRAM_CHAT_ID`.                                                                                      |
-| `--drain` | Advance saved update offset past all currently queued Telegram updates. Add `--batch` to process and output pending updates as a `CoalescedBatch` JSON object.        |
-| `--wait`  | Long-poll `getUpdates` until a matching message, photo, voice note, or callback arrives; prints a JSON array to stdout (or a `CoalescedBatch` object with `--batch`). |
+| Flag            | Description                                                                                                                                                           |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--check`       | Verify `TELEGRAM_BOT_TOKEN` via `getMe` and auto-detect/save `TELEGRAM_CHAT_ID`.                                                                                      |
+| `--drain`       | Advance saved update offset past all currently queued Telegram updates. Add `--batch` to process and output pending updates as a `CoalescedBatch` JSON object.        |
+| `--wait`        | Long-poll `getUpdates` until a matching message, photo, voice note, or callback arrives; prints a JSON array to stdout (or a `CoalescedBatch` object with `--batch`). |
+| `--typing`      | Start a detached `sendChatAction` heartbeat worker that refreshes every 4s until the next outbound send, `--wait`, `--stop-typing`, or TTL expiry.                    |
+| `--stop-typing` | Stop any active typing heartbeat worker for the current `--state-dir`.                                                                                                |
 
 ### Content & Media
 
@@ -97,6 +100,25 @@ Both `agy-telegram-bridge` and the short alias `agy-tg` run the same CLI.
 | `--callback-text <text>` | Label for an inline callback button (requires `--callback-data`).                                               |
 | `--callback-data <data>` | Payload returned when the callback button is tapped (requires `--callback-text`).                               |
 | `--buttons-file <json>`  | Load inline keyboard buttons from a JSON file (flat array for 1 button/row, or 2D array for multi-button rows). |
+
+### Typing Indicator ("Agent Is Thinking")
+
+Telegram automatically clears a chat action after ~5 seconds or as soon as a message is sent. `agy-tg` manages a lightweight detached heartbeat worker (tracked atomically in `<stateDir>/typing.json`) so the user sees `typing...` throughout long reasoning or tool runs without leaving orphan processes behind.
+
+| Flag                       | Description                                                                                                                                                                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--typing-once`            | Send a single `sendChatAction` request without spawning a background heartbeat worker.                                                                                                                                                      |
+| `--typing-action <action>` | Telegram chat action to send (`typing`, `upload_photo`, `record_video`, `upload_video`, `record_voice`, `upload_voice`, `upload_document`, `choose_sticker`, `find_location`, `record_video_note`, `upload_video_note`; default: `typing`). |
+| `--typing-timeout <sec>`   | Safety TTL in seconds for the detached heartbeat worker (`5`..`1800`, default: `120` or `TELEGRAM_TYPING_TIMEOUT`).                                                                                                                         |
+| `--auto-typing`            | In `--wait`, automatically start a typing heartbeat as soon as incoming user message(s) are received.                                                                                                                                       |
+| `--no-auto-typing`         | In `--wait`, disable auto-typing even when `TELEGRAM_AUTO_TYPING=1` is set in `.env` or the environment.                                                                                                                                    |
+| `--keep-typing`            | On outbound sends (`--text`, `--file`, `--photo`, `--document`, `--video`, `--compare`), keep/refresh the typing heartbeat after sending instead of stopping it (useful for intermediate progress messages).                                |
+
+Lifecycle rules:
+
+- Starting `--wait` automatically stops any stale typing heartbeat (the agent is back to waiting).
+- When `--wait` receives user message(s) with `--auto-typing` (or `TELEGRAM_AUTO_TYPING=1`), it immediately starts a detached typing heartbeat before returning.
+- Any outbound send automatically stops the active typing heartbeat right before sending—unless `--keep-typing` is passed, in which case the heartbeat is refreshed right after sending so Telegram restores the indicator.
 
 ### Burst Coalescing & Pre-Send Guard
 
@@ -208,6 +230,24 @@ agy-tg --text "Tests passed. Deploying to staging now." --abort-if-inbox --batch
 # Exit code 2 -> user sent new messages first; read them from stdout and reconsider before sending
 ```
 
+**Show `typing...` while the agent thinks (automatic or manual):**
+
+```bash
+# Automatic: start typing immediately when a user reply arrives, stop on final answer
+agy-tg --wait --auto-typing --batch
+
+# Send an intermediate progress update while keeping the typing indicator active
+agy-tg --text "Running integration tests..." --keep-typing
+
+# Final answer automatically stops the typing heartbeat
+agy-tg --text "All 42 tests passed!"
+
+# Manual controls
+agy-tg --typing --typing-timeout 180
+agy-tg --typing --typing-once --typing-action upload_document
+agy-tg --stop-typing
+```
+
 ## Configuration (`.env`)
 
 ```dotenv
@@ -217,6 +257,10 @@ TELEGRAM_CHAT_ID=
 # Burst coalescing defaults for --wait (ms)
 TG_WAIT_DEBOUNCE_MS=2500
 TG_WAIT_MAX_WAIT_MS=12000
+
+# Typing indicator defaults
+TELEGRAM_AUTO_TYPING=0
+TELEGRAM_TYPING_TIMEOUT=120
 
 # Voice transcription: auto | gemini | openai | none
 STT_PROVIDER=auto
@@ -317,9 +361,10 @@ Exported symbols:
 
 - Environment: `parseEnvContent`, `resolveEnvPath`, `loadEnv`, `saveChatId`
 - Telegram client & coalescing: `TelegramClient`, `createTelegramClient`, `waitForUpdates`, `coalesceMessages`, `isRelevantUpdate`, `isFatalTelegramError`, `TELEGRAM_API_BASE`, `DEFAULT_WAIT_DEBOUNCE_MS`, `DEFAULT_WAIT_MAX_WAIT_MS`, `FATAL_TELEGRAM_CODES`
+- Typing heartbeat: `CHAT_ACTIONS`, `isChatAction`, `isFatalTypingError`, `startTypingHeartbeat`, `stopTypingHeartbeat`, `createTypingController`, `readTypingState`, `writeTypingStateAtomic`, `removeTypingStateIfTokenMatches`, `resolveTypingWorkerPath`, `DEFAULT_TYPING_ACTION`, `DEFAULT_TYPING_TIMEOUT_SEC`, `MIN_TYPING_TIMEOUT_SEC`, `MAX_TYPING_TIMEOUT_SEC`, `DEFAULT_TYPING_INTERVAL_MS`
 - Transcription: `transcribeAudio`, `transcribeWithGemini`, `transcribeWithOpenAI`, `detectAudioMimeType`, `DEFAULT_GEMINI_MODEL`, `DEFAULT_OPENAI_MODEL`, `DEFAULT_TRANSCRIBE_PROMPT`
 - CLI helpers: `parseArgs`, `buildInlineKeyboard`, `processUpdates`, `runCli`, `loadOffset`, `saveOffset`, `CliError`, `EXIT_CODE_NEW_INBOX`, `DEFAULT_STATE_DIR`, `DEFAULT_CALLBACK_ACK_TEXT`, `MAX_DRAIN_ITERATIONS`, `getHelpText`, `getVersion`
-- Types: `IncomingMessage`, `IncomingTextOrMediaEvent`, `IncomingCallbackEvent`, `CoalescedBatch`, `WaitForUpdatesOptions`, `WaitForUpdatesResult`, `TelegramClientOptions`, `TelegramUpdate`, `TelegramMessage`, `TelegramInlineKeyboardMarkup`, `ParsedCliOptions`, `RunCliOptions`, and more.
+- Types: `ChatAction`, `TypingStateFile`, `TypingController`, `StartTypingHeartbeatOptions`, `StartTypingHeartbeatResult`, `StopTypingHeartbeatOptions`, `StopTypingHeartbeatResult`, `IncomingMessage`, `IncomingTextOrMediaEvent`, `IncomingCallbackEvent`, `CoalescedBatch`, `WaitForUpdatesOptions`, `WaitForUpdatesResult`, `TelegramClientOptions`, `TelegramUpdate`, `TelegramMessage`, `TelegramInlineKeyboardMarkup`, `ParsedCliOptions`, `RunCliOptions`, and more.
 
 ## Security Notes
 

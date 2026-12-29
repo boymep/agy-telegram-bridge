@@ -24,6 +24,30 @@ export {
 } from './transcribe.js';
 
 export {
+  TYPING_STATE_FILENAME,
+  DEFAULT_TYPING_ACTION,
+  DEFAULT_TYPING_TIMEOUT_SEC,
+  MIN_TYPING_TIMEOUT_SEC,
+  MAX_TYPING_TIMEOUT_SEC,
+  DEFAULT_TYPING_INTERVAL_MS,
+  FATAL_TYPING_TELEGRAM_CODES,
+  isChatAction,
+  isFatalTypingError,
+  getTypingStatePath,
+  resolveTypingWorkerPath,
+  readTypingState,
+  writeTypingStateAtomic,
+  removeTypingStateIfTokenMatches,
+  isMatchingWorkerCommand,
+  readPosixProcessCommand,
+  startTypingHeartbeat,
+  stopTypingHeartbeat,
+  createTypingController,
+} from './typing.js';
+
+export { CHAT_ACTIONS } from './types.js';
+
+export {
   DEFAULT_STATE_DIR,
   DEFAULT_CALLBACK_ACK_TEXT,
   MAX_DRAIN_ITERATIONS,
@@ -48,6 +72,13 @@ export type {
   LoadEnvOptions,
   SaveChatIdOptions,
   TelegramParseMode,
+  ChatAction,
+  TypingStateFile,
+  StartTypingHeartbeatOptions,
+  StartTypingHeartbeatResult,
+  StopTypingHeartbeatOptions,
+  StopTypingHeartbeatResult,
+  TypingController,
   TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
   TelegramUser,

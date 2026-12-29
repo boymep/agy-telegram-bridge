@@ -8,6 +8,15 @@ import {
   createTelegramClient,
 } from './telegram.js';
 import { detectAudioMimeType, transcribeAudio } from './transcribe.js';
+import {
+  DEFAULT_TYPING_ACTION,
+  DEFAULT_TYPING_TIMEOUT_SEC,
+  MAX_TYPING_TIMEOUT_SEC,
+  MIN_TYPING_TIMEOUT_SEC,
+  createTypingController,
+  isChatAction,
+} from './typing.js';
+import { CHAT_ACTIONS } from './types.js';
 import type { TelegramClient } from './telegram.js';
 import type {
   BuildInlineKeyboardOptions,
@@ -22,6 +31,7 @@ import type {
   TelegramUpdate,
   TranscribeAudioOptions,
   TranscribeAudioResult,
+  TypingController,
   WritableOutput,
 } from './types.js';
 
@@ -82,18 +92,22 @@ Zero-dependency two-way Telegram bridge CLI for AI coding agents.
 Usage:
   agy-tg --check
   agy-tg --drain [--batch]
-  agy-tg --wait [--timeout <sec>] [--debounce <ms>] [--max-wait <ms>] [--batch] [--callback-ack-text <text>]
-  agy-tg --text <message> [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
-  agy-tg --file <path> [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
-  agy-tg --photo <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
-  agy-tg --document <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
-  agy-tg --video <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
-  agy-tg --compare <leftImg> <rightImg> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--batch] [buttons...]
+  agy-tg --wait [--timeout <sec>] [--debounce <ms>] [--max-wait <ms>] [--batch] [--auto-typing | --no-auto-typing] [--typing-action <action>] [--typing-timeout <sec>] [--callback-ack-text <text>]
+  agy-tg --typing [--typing-once] [--typing-action <action>] [--typing-timeout <sec>]
+  agy-tg --stop-typing
+  agy-tg --text <message> [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg --file <path> [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg --photo <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg --document <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg --video <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg --compare <leftImg> <rightImg> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
 
 Modes:
   --check                     Verify bot token and auto-detect TELEGRAM_CHAT_ID
   --drain                     Advance saved offset past pending updates (add --batch to output JSON batch)
   --wait                      Long-poll until a reply, photo, voice note, or callback arrives
+  --typing                    Start a detached typing heartbeat until next send, --wait, --stop-typing, or TTL
+  --stop-typing               Stop any active typing heartbeat for the current state directory
 
 Content & Media:
   --text <string>             Message text or media caption (unescapes literal \\n to newlines)
@@ -111,6 +125,14 @@ Inline Buttons:
   --callback-text <text>      Inline callback button label (requires --callback-data)
   --callback-data <data>      Inline callback payload (requires --callback-text)
   --buttons-file <json>       Load inline keyboard buttons from a JSON file
+
+Typing Indicator:
+  --typing-once               Send a single sendChatAction without spawning a background heartbeat
+  --typing-action <action>    Telegram chat action (default: "${DEFAULT_TYPING_ACTION}")
+  --typing-timeout <sec>      Heartbeat safety TTL in seconds (${MIN_TYPING_TIMEOUT_SEC}..${MAX_TYPING_TIMEOUT_SEC}, default: ${DEFAULT_TYPING_TIMEOUT_SEC})
+  --auto-typing               In --wait, start typing heartbeat automatically when a message arrives
+  --no-auto-typing            In --wait, disable auto-typing even if TELEGRAM_AUTO_TYPING is enabled
+  --keep-typing               On outbound sends, keep/refresh typing heartbeat after sending
 
 Burst Coalescing & Inbox Guard:
   --debounce <ms>             Sliding debounce window after first message in --wait (default: ${DEFAULT_WAIT_DEBOUNCE_MS}, 0 disables)
@@ -153,6 +175,40 @@ function resolveNonNegativeMs(
   return defaultValue;
 }
 
+function resolveAutoTyping(cliValue: boolean | undefined, envValue: string | undefined): boolean {
+  if (cliValue !== undefined) {
+    return cliValue;
+  }
+  if (envValue === undefined) {
+    return false;
+  }
+  const normalized = envValue.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+function resolveTypingTimeoutSec(
+  cliValue: number | undefined,
+  envValue: string | undefined,
+): number {
+  if (cliValue !== undefined) {
+    return cliValue;
+  }
+  if (envValue !== undefined && envValue.trim() !== '') {
+    const parsed = Number(envValue);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < MIN_TYPING_TIMEOUT_SEC ||
+      parsed > MAX_TYPING_TIMEOUT_SEC
+    ) {
+      throw new CliError(
+        `Invalid TELEGRAM_TYPING_TIMEOUT value "${envValue}". Must be a number of seconds between ${MIN_TYPING_TIMEOUT_SEC} and ${MAX_TYPING_TIMEOUT_SEC}.`,
+      );
+    }
+    return parsed;
+  }
+  return DEFAULT_TYPING_TIMEOUT_SEC;
+}
+
 /**
  * Parse CLI arguments into a normalized options object.
  */
@@ -163,6 +219,13 @@ export function parseArgs(argv: string[]): ParsedCliOptions {
     check: false,
     drain: false,
     wait: false,
+    typing: false,
+    stopTyping: false,
+    typingOnce: false,
+    typingAction: DEFAULT_TYPING_ACTION,
+    typingTimeoutSec: undefined,
+    autoTyping: undefined,
+    keepTyping: false,
     batch: false,
     abortIfInbox: false,
     text: undefined,
@@ -185,6 +248,9 @@ export function parseArgs(argv: string[]): ParsedCliOptions {
     debounce: undefined,
     maxWait: undefined,
   };
+
+  let sawAutoTyping = false;
+  let sawNoAutoTyping = false;
 
   const requireNext = (flag: string, idx: number, { rejectEmpty = false } = {}): string => {
     if (idx + 1 >= argv.length) {
@@ -216,6 +282,53 @@ export function parseArgs(argv: string[]): ParsedCliOptions {
         break;
       case '--wait':
         opts.wait = true;
+        break;
+      case '--typing':
+        opts.typing = true;
+        break;
+      case '--stop-typing':
+        opts.stopTyping = true;
+        break;
+      case '--typing-once':
+        opts.typingOnce = true;
+        break;
+      case '--typing-action': {
+        const raw = requireNext(arg, i, { rejectEmpty: true });
+        if (!isChatAction(raw)) {
+          throw new CliError(
+            `Invalid --typing-action value "${raw}". Must be one of: ${CHAT_ACTIONS.join(', ')}.`,
+          );
+        }
+        opts.typingAction = raw;
+        i += 1;
+        break;
+      }
+      case '--typing-timeout': {
+        const raw = requireNext(arg, i);
+        const seconds = raw.trim() === '' ? Number.NaN : Number(raw);
+        if (
+          !Number.isFinite(seconds) ||
+          seconds < MIN_TYPING_TIMEOUT_SEC ||
+          seconds > MAX_TYPING_TIMEOUT_SEC
+        ) {
+          throw new CliError(
+            `Invalid --typing-timeout value "${raw}". Must be a number of seconds between ${MIN_TYPING_TIMEOUT_SEC} and ${MAX_TYPING_TIMEOUT_SEC}.`,
+          );
+        }
+        opts.typingTimeoutSec = seconds;
+        i += 1;
+        break;
+      }
+      case '--auto-typing':
+        sawAutoTyping = true;
+        opts.autoTyping = true;
+        break;
+      case '--no-auto-typing':
+        sawNoAutoTyping = true;
+        opts.autoTyping = false;
+        break;
+      case '--keep-typing':
+        opts.keepTyping = true;
         break;
       case '--batch':
         opts.batch = true;
@@ -345,9 +458,17 @@ export function parseArgs(argv: string[]): ParsedCliOptions {
   if (opts.check) activeModes.push('--check');
   if (opts.drain) activeModes.push('--drain');
   if (opts.wait) activeModes.push('--wait');
+  if (opts.typing || opts.typingOnce) {
+    activeModes.push(opts.typing ? '--typing' : '--typing-once');
+  }
+  if (opts.stopTyping) activeModes.push('--stop-typing');
 
   if (activeModes.length > 1) {
     throw new CliError(`Cannot combine modes: ${activeModes.join(', ')}`);
+  }
+
+  if (sawAutoTyping && sawNoAutoTyping) {
+    throw new CliError('Cannot combine --auto-typing and --no-auto-typing.');
   }
 
   if (opts.html && opts.markdown) {
@@ -396,9 +517,13 @@ export function parseArgs(argv: string[]): ParsedCliOptions {
     throw new CliError(`Cannot combine --abort-if-inbox with ${activeModes[0]}.`);
   }
 
+  if (opts.keepTyping && activeModes.length > 0) {
+    throw new CliError(`Cannot combine --keep-typing with ${activeModes[0]}.`);
+  }
+
   if (activeModes.length === 0 && !hasSendPayload) {
     throw new CliError(
-      'Provide a mode (--check, --drain, --wait) or content (--text, --file, --photo, --document, --video, --compare). Run with --help for usage.',
+      'Provide a mode (--check, --drain, --wait, --typing, --stop-typing) or content (--text, --file, --photo, --document, --video, --compare). Run with --help for usage.',
     );
   }
 
@@ -708,6 +833,7 @@ export async function runCli(
     fetchImpl,
     now,
     sleep,
+    typingController,
   }: RunCliOptions = {},
 ): Promise<number> {
   const opts = parseArgs(argv);
@@ -726,6 +852,19 @@ export async function runCli(
   const envPath = resolveEnvPath({ envFile: opts.envFile, cwd });
   const stateDir = path.resolve(cwd, opts.stateDir);
   const inboxDir = path.join(stateDir, 'inbox');
+  const typing: TypingController = typingController ?? createTypingController();
+
+  if (opts.stopTyping) {
+    const res = await typing.stop(stateDir);
+    if (res.stopped) {
+      stdout.write(`Stopped typing heartbeat (pid=${res.pid})\n`);
+    } else if (res.hadStateFile) {
+      stdout.write('Cleared stale typing state (no active worker running)\n');
+    } else {
+      stdout.write('No active typing heartbeat\n');
+    }
+    return 0;
+  }
 
   const token = env.TELEGRAM_BOT_TOKEN;
   if (!token) {
@@ -733,6 +872,32 @@ export async function runCli(
   }
 
   const client = createTelegramClient({ token, fetchImpl });
+
+  if (opts.typing || opts.typingOnce) {
+    const chatId = env.TELEGRAM_CHAT_ID;
+    if (!chatId) {
+      throw new CliError('Missing TELEGRAM_CHAT_ID. Run --check after sending /start to your bot.');
+    }
+
+    if (opts.typingOnce) {
+      await client.sendChatAction(chatId, opts.typingAction);
+      stdout.write(`Sent chat action=${opts.typingAction} to chat_id=${chatId}\n`);
+      return 0;
+    }
+
+    const timeoutSec = resolveTypingTimeoutSec(opts.typingTimeoutSec, env.TELEGRAM_TYPING_TIMEOUT);
+    const started = await typing.start({
+      stateDir,
+      botToken: token,
+      chatId,
+      action: opts.typingAction,
+      timeoutSec,
+    });
+    stdout.write(
+      `Started typing heartbeat pid=${started.pid} action=${started.action} ttl=${timeoutSec}s chat_id=${chatId}\n`,
+    );
+    return 0;
+  }
 
   if (opts.check) {
     const me = await client.getMe();
@@ -852,6 +1017,13 @@ export async function runCli(
       DEFAULT_WAIT_MAX_WAIT_MS,
       'TG_WAIT_MAX_WAIT_MS',
     );
+    const autoTypingEnabled = resolveAutoTyping(opts.autoTyping, env.TELEGRAM_AUTO_TYPING);
+    const typingTimeoutSec = autoTypingEnabled
+      ? resolveTypingTimeoutSec(opts.typingTimeoutSec, env.TELEGRAM_TYPING_TIMEOUT)
+      : undefined;
+
+    // Agent is back to waiting for user input: stop any stale typing indicator.
+    await typing.stop(stateDir);
 
     const clock = now ?? (() => Date.now());
     let offset = loadOffset(stateDir);
@@ -920,6 +1092,22 @@ export async function runCli(
       }
 
       if (events.length > 0) {
+        if (autoTypingEnabled && typingTimeoutSec !== undefined) {
+          try {
+            await typing.start({
+              stateDir,
+              botToken: token,
+              chatId,
+              action: opts.typingAction,
+              timeoutSec: typingTimeoutSec,
+            });
+          } catch (err: unknown) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            stderr.write(
+              `Warning: failed to start auto-typing heartbeat: ${redactTokenText(errMsg, token)}\n`,
+            );
+          }
+        }
         stdout.write(formatInboxOutput(events, opts.batch));
         return 0;
       }
@@ -995,6 +1183,15 @@ export async function runCli(
     cwd,
   });
 
+  const typingTimeoutSec = opts.keepTyping
+    ? resolveTypingTimeoutSec(opts.typingTimeoutSec, env.TELEGRAM_TYPING_TIMEOUT)
+    : undefined;
+
+  if (!opts.keepTyping) {
+    await typing.stop(stateDir);
+  }
+
+  let outputLine: string;
   if (opts.compare) {
     const [leftImg, rightImg] = [
       path.resolve(cwd, opts.compare[0]),
@@ -1010,50 +1207,63 @@ export async function runCli(
     });
     const firstMsg = Array.isArray(mediaMessages) ? mediaMessages[0] : mediaMessages;
     const firstId = firstMsg?.message_id ?? 0;
-    if (actionMessage) {
-      stdout.write(
-        `Sent album=${firstId} + action_message_id=${actionMessage.message_id} to chat_id=${chatId}\n`,
-      );
-    } else {
-      stdout.write(`Sent album=${firstId} to chat_id=${chatId}\n`);
-    }
-    return 0;
-  }
-
-  let sent: TelegramSentMessage;
-  if (opts.photo) {
-    sent = await client.sendPhoto({
-      chatId,
-      filePath: path.resolve(cwd, opts.photo),
-      caption: text || undefined,
-      parseMode,
-      replyMarkup,
-    });
-  } else if (opts.document) {
-    sent = await client.sendDocument({
-      chatId,
-      filePath: path.resolve(cwd, opts.document),
-      caption: text || undefined,
-      parseMode,
-      replyMarkup,
-    });
-  } else if (opts.video) {
-    sent = await client.sendVideo({
-      chatId,
-      filePath: path.resolve(cwd, opts.video),
-      caption: text || undefined,
-      parseMode,
-      replyMarkup,
-    });
+    outputLine = actionMessage
+      ? `Sent album=${firstId} + action_message_id=${actionMessage.message_id} to chat_id=${chatId}\n`
+      : `Sent album=${firstId} to chat_id=${chatId}\n`;
   } else {
-    sent = await client.sendMessage({
-      chatId,
-      text,
-      parseMode,
-      replyMarkup,
-    });
+    let sent: TelegramSentMessage;
+    if (opts.photo) {
+      sent = await client.sendPhoto({
+        chatId,
+        filePath: path.resolve(cwd, opts.photo),
+        caption: text || undefined,
+        parseMode,
+        replyMarkup,
+      });
+    } else if (opts.document) {
+      sent = await client.sendDocument({
+        chatId,
+        filePath: path.resolve(cwd, opts.document),
+        caption: text || undefined,
+        parseMode,
+        replyMarkup,
+      });
+    } else if (opts.video) {
+      sent = await client.sendVideo({
+        chatId,
+        filePath: path.resolve(cwd, opts.video),
+        caption: text || undefined,
+        parseMode,
+        replyMarkup,
+      });
+    } else {
+      sent = await client.sendMessage({
+        chatId,
+        text,
+        parseMode,
+        replyMarkup,
+      });
+    }
+    outputLine = `Sent message_id=${sent.message_id} to chat_id=${chatId}\n`;
   }
 
-  stdout.write(`Sent message_id=${sent.message_id} to chat_id=${chatId}\n`);
+  if (opts.keepTyping && typingTimeoutSec !== undefined) {
+    try {
+      await typing.start({
+        stateDir,
+        botToken: token,
+        chatId,
+        action: opts.typingAction,
+        timeoutSec: typingTimeoutSec,
+      });
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      stderr.write(
+        `Warning: failed to refresh typing heartbeat: ${redactTokenText(errMsg, token)}\n`,
+      );
+    }
+  }
+
+  stdout.write(outputLine);
   return 0;
 }

@@ -24,6 +24,73 @@ export interface SaveChatIdOptions {
 
 export type TelegramParseMode = 'HTML' | 'MarkdownV2' | 'Markdown';
 
+export const CHAT_ACTIONS = [
+  'typing',
+  'upload_photo',
+  'record_video',
+  'upload_video',
+  'record_voice',
+  'upload_voice',
+  'upload_document',
+  'choose_sticker',
+  'find_location',
+  'record_video_note',
+  'upload_video_note',
+] as const;
+
+export type ChatAction = (typeof CHAT_ACTIONS)[number];
+
+export interface TypingStateFile {
+  pid: number;
+  token: string;
+  action: ChatAction;
+  chatId: string;
+  startedAt: number;
+  expiresAt: number;
+}
+
+export interface StartTypingHeartbeatOptions {
+  stateDir: string;
+  botToken: string;
+  chatId: string | number;
+  action?: ChatAction | undefined;
+  timeoutSec?: number | undefined;
+  intervalMs?: number | undefined;
+  apiBase?: string | undefined;
+  workerPath?: string | undefined;
+}
+
+export interface StartTypingHeartbeatResult {
+  pid: number;
+  token: string;
+  action: ChatAction;
+  chatId: string;
+  startedAt: number;
+  expiresAt: number;
+  statePath: string;
+}
+
+export interface StopTypingHeartbeatOptions {
+  readProcessCommand?: ((pid: number) => string | null) | undefined;
+  killProcess?: ((pid: number, signal: NodeJS.Signals) => void) | undefined;
+}
+
+export interface StopTypingHeartbeatResult {
+  stopped: boolean;
+  pid?: number | undefined;
+  hadStateFile: boolean;
+}
+
+export interface TypingController {
+  start(
+    options: StartTypingHeartbeatOptions,
+  ): StartTypingHeartbeatResult | Promise<StartTypingHeartbeatResult>;
+  stop(
+    stateDir: string,
+    options?: StopTypingHeartbeatOptions,
+  ): StopTypingHeartbeatResult | Promise<StopTypingHeartbeatResult>;
+}
+
 export interface TelegramInlineKeyboardButton {
   text: string;
   url?: string;
@@ -318,6 +385,13 @@ export interface ParsedCliOptions {
   check: boolean;
   drain: boolean;
   wait: boolean;
+  typing: boolean;
+  stopTyping: boolean;
+  typingOnce: boolean;
+  typingAction: ChatAction;
+  typingTimeoutSec: number | undefined;
+  autoTyping: boolean | undefined;
+  keepTyping: boolean;
   batch: boolean;
   abortIfInbox: boolean;
   text: string | undefined;
@@ -358,4 +432,5 @@ export interface RunCliOptions {
   fetchImpl?: typeof fetch | undefined;
   now?: (() => number) | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
+  typingController?: TypingController | undefined;
 }
