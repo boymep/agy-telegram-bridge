@@ -4,6 +4,7 @@ export {
   TELEGRAM_API_BASE,
   DEFAULT_WAIT_DEBOUNCE_MS,
   DEFAULT_WAIT_MAX_WAIT_MS,
+  TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES,
   FATAL_TELEGRAM_CODES,
   isFatalTelegramError,
   isRelevantUpdate,
@@ -66,6 +67,73 @@ export {
 
 export type { ProcessUpdatesOptions, ProcessUpdatesResult } from './cli.js';
 
+export {
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_MAX_WAIT_MS,
+  DEFAULT_PRINT_TIMEOUT,
+  DEFAULT_TYPING_INTERVAL_MS as DEFAULT_DAEMON_TYPING_INTERVAL_MS,
+  DAEMON_VALID_MODES,
+  DEFAULT_BACKOFF_MS,
+  DaemonConfigError,
+  redactDaemonSecrets,
+  truncateTail,
+  appendTail,
+  parseDurationMs,
+  extractBalancedJsonArrays,
+  parseWaitEventsDetailed,
+  parseWaitEvents,
+  buildDaemonPrompt,
+  coalesceQueuedBatches,
+  BotQueueWorker,
+  resolveBridgeBinPath,
+  buildChildEnv,
+  resolveAgyBin,
+  loadAndValidateDaemonConfig,
+  buildBridgeCommandArgs,
+  runDaemon,
+} from './daemon.js';
+
+export type {
+  DaemonMode,
+  DaemonBotConfigRaw,
+  DaemonConfigFile,
+  ResolvedDaemonBotConfig,
+  ResolvedDaemonConfig,
+  DaemonIncomingAttachment,
+  DaemonIncomingReplyTo,
+  DaemonIncomingEvent,
+  DaemonBotRunStatus,
+  DaemonBotStatus,
+  DaemonStatusSnapshot,
+  LoadDaemonConfigOptions,
+  RunDaemonOptions,
+  BotQueueWorkerOptions,
+} from './daemon.js';
+
+export {
+  DEFAULT_LAUNCHD_LABEL,
+  DEFAULT_LAUNCHD_THROTTLE_INTERVAL,
+  escapeXml,
+  getDefaultLaunchdPlistPath,
+  renderLaunchdPlist,
+  installLaunchdService,
+  uninstallLaunchdService,
+  parseDaemonCliArgs,
+  getDaemonHelpText,
+  runDaemonCli,
+} from './launchd.js';
+
+export type {
+  LaunchdPlistOptions,
+  InstallLaunchdOptions,
+  InstallLaunchdResult,
+  UninstallLaunchdOptions,
+  UninstallLaunchdResult,
+  DaemonCliCommand,
+  ParsedDaemonCliArgs,
+  RunDaemonCliOptions,
+} from './launchd.js';
+
 export type {
   EnvMap,
   WritableOutput,
@@ -90,6 +158,7 @@ export type {
   TelegramAudio,
   TelegramDocument,
   TelegramVideo,
+  TelegramVideoNote,
   TelegramAnimation,
   TelegramTextQuote,
   TelegramMessage,

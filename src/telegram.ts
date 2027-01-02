@@ -32,6 +32,7 @@ import type {
 export const TELEGRAM_API_BASE = 'https://api.telegram.org';
 export const DEFAULT_WAIT_DEBOUNCE_MS = 2500;
 export const DEFAULT_WAIT_MAX_WAIT_MS = 12000;
+export const TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 
 export const FATAL_TELEGRAM_CODES = new Set<number>([401, 404, 409]);
 
@@ -103,10 +104,13 @@ export function isRelevantUpdate(update: TelegramUpdate, chatId?: string | numbe
     msg.text ||
     msg.caption ||
     (Array.isArray(msg.photo) && msg.photo.length > 0) ||
+    msg.video ||
+    msg.video_note ||
     msg.voice ||
     msg.audio ||
     msg.document?.mime_type?.startsWith('image/') ||
-    msg.document?.mime_type?.startsWith('audio/'),
+    msg.document?.mime_type?.startsWith('audio/') ||
+    msg.document?.mime_type?.startsWith('video/'),
   );
 }
 
@@ -140,7 +144,7 @@ export function extractReplyContext(msg: TelegramMessage): ReplyContext | undefi
   let mediaType: ReplyMediaType | undefined;
   if (Array.isArray(reply.photo) && reply.photo.length > 0) {
     mediaType = 'photo';
-  } else if (reply.video) {
+  } else if (reply.video || reply.video_note) {
     mediaType = 'video';
   } else if (reply.animation) {
     mediaType = 'animation';
@@ -200,6 +204,7 @@ export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
       combinedText: '',
       photoPaths: [],
       voicePaths: [],
+      videoPaths: [],
       callbackData: [],
       messages: [],
     };
@@ -209,6 +214,7 @@ export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
   const texts: string[] = [];
   const photoPaths: string[] = [];
   const voicePaths: string[] = [];
+  const videoPaths: string[] = [];
   const callbackData: string[] = [];
 
   for (const item of list) {
@@ -235,6 +241,9 @@ export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
     if (item.voicePath) {
       voicePaths.push(item.voicePath);
     }
+    if (item.videoPath) {
+      videoPaths.push(item.videoPath);
+    }
   }
 
   const first = list[0];
@@ -248,6 +257,7 @@ export function coalesceMessages(messages: IncomingMessage[]): CoalescedBatch {
     combinedText: texts.join('\n'),
     photoPaths,
     voicePaths,
+    videoPaths,
     callbackData,
     messages: list,
   };

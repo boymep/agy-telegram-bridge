@@ -169,6 +169,14 @@ export interface TelegramVideo {
   file_size?: number;
 }
 
+export interface TelegramVideoNote {
+  file_id: string;
+  file_unique_id?: string;
+  length?: number;
+  duration?: number;
+  file_size?: number;
+}
+
 export interface TelegramAnimation {
   file_id: string;
   file_unique_id?: string;
@@ -193,6 +201,7 @@ export interface TelegramMessage {
   caption?: string;
   photo?: TelegramPhotoSize[];
   video?: TelegramVideo;
+  video_note?: TelegramVideoNote;
   voice?: TelegramVoice;
   audio?: TelegramAudio;
   document?: TelegramDocument;
@@ -363,6 +372,7 @@ export interface IncomingTextOrMediaEvent {
   text?: string;
   photoPath?: string;
   voicePath?: string;
+  videoPath?: string;
   transcriptionProvider?: string;
   replyTo?: ReplyContext;
 }
@@ -385,6 +395,7 @@ export interface CoalescedBatch {
   combinedText: string;
   photoPaths: string[];
   voicePaths: string[];
+  videoPaths: string[];
   callbackData: string[];
   messages: IncomingMessage[];
 }

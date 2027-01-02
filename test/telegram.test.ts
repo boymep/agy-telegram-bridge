@@ -647,6 +647,7 @@ describe('coalesceMessages', () => {
       combinedText: '',
       photoPaths: [],
       voicePaths: [],
+      videoPaths: [],
       callbackData: [],
       messages: [],
     });

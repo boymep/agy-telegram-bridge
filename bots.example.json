@@ -1,0 +1,35 @@
+{
+  "logsDir": "./logs",
+  "stateDir": "./state",
+  "bots": [
+    {
+      "id": "my-project",
+      "enabled": true,
+      "envFile": "/absolute/path/to/my-project/.env.telegram",
+      "stateDir": "./state/bots/my-project",
+      "cwd": "/absolute/path/to/my-project",
+      "conversationId": "00000000-0000-0000-0000-000000000000",
+      "mode": "auto",
+      "dangerouslySkipPermissions": true,
+      "printTimeout": "300s",
+      "debounceMs": 5000,
+      "maxWaitMs": 20000,
+      "typingIntervalMs": 4200,
+      "extraInstruction": "Reply to the user in Telegram via `agy-tg --env-file /absolute/path/to/my-project/.env.telegram --state-dir ./state/bots/my-project --text \"...\"` (or `--photo` / `--document`). NEVER call `--wait` after replying: incoming Telegram messages are polled continuously by the external `agy-tg daemon`."
+    },
+    {
+      "id": "legacy-wrapper-bot",
+      "enabled": false,
+      "notifyScript": "/absolute/path/to/other-project/scripts/notify-telegram.mjs",
+      "cwd": "/absolute/path/to/other-project",
+      "conversationId": "11111111-1111-1111-1111-111111111111",
+      "mode": "accept-edits",
+      "dangerouslySkipPermissions": false,
+      "printTimeout": "300s",
+      "debounceMs": 5000,
+      "maxWaitMs": 20000,
+      "typingIntervalMs": 4200,
+      "extraInstruction": "Reply to the user in Telegram via `node /absolute/path/to/other-project/scripts/notify-telegram.mjs --text \"...\"`. NEVER call `--wait` after replying: incoming Telegram messages are polled continuously by the external `agy-tg daemon`."
+    }
+  ]
+}

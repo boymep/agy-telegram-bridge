@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnv, resolveEnvPath, saveChatId } from './env.js';
+import { runDaemonCli } from './launchd.js';
 import {
   DEFAULT_WAIT_DEBOUNCE_MS,
   DEFAULT_WAIT_MAX_WAIT_MS,
+  TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES,
   coalesceMessages,
   createTelegramClient,
   extractReplyContext,
@@ -102,11 +104,20 @@ Usage:
   agy-tg --document <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
   agy-tg --video <path> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
   agy-tg --compare <leftImg> <rightImg> [--text <caption>] [--html | --markdown] [--abort-if-inbox] [--keep-typing] [--batch] [buttons...]
+  agy-tg daemon --config <bots.json> [--dry-run]
+  agy-tg daemon <plist | install-launchd | uninstall-launchd> [options...]
+
+Daemon:
+  daemon --config <bots.json> [--dry-run]  Run multi-bot daemon (or validate config with --dry-run)
+  daemon plist                             Print or write macOS LaunchAgent plist XML
+  daemon install-launchd                   Install and load macOS LaunchAgent service
+  daemon uninstall-launchd                 Stop and remove macOS LaunchAgent service
+  daemon --help                            Show full daemon subcommand options
 
 Modes:
   --check                     Verify bot token and auto-detect TELEGRAM_CHAT_ID
   --drain                     Advance saved offset past pending updates (add --batch to output JSON batch)
-  --wait                      Long-poll until a reply, photo, voice note, or callback arrives
+  --wait                      Long-poll until a reply, photo, video, voice note, or callback arrives
   --typing                    Start a detached typing heartbeat until next send, --wait, --stop-typing, or TTL
   --stop-typing               Stop any active typing heartbeat for the current state directory
 
@@ -615,9 +626,34 @@ export function saveOffset(stateDir: string, offset: number): void {
   fs.writeFileSync(path.join(stateDir, 'offset'), `${offset}\n`, 'utf8');
 }
 
+const VIDEO_MIME_EXTENSIONS: Record<string, string> = {
+  'video/quicktime': '.mov',
+  'video/webm': '.webm',
+  'video/x-matroska': '.mkv',
+  'video/x-msvideo': '.avi',
+  'video/mp4': '.mp4',
+};
+
+function resolveVideoFallbackExt(fileName?: string, mimeType?: string): string {
+  if (fileName) {
+    const ext = path.extname(fileName).toLowerCase();
+    if (/^\.[a-z0-9]{1,10}$/i.test(ext)) {
+      return ext;
+    }
+  }
+  if (mimeType) {
+    const normalized = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+    const mapped = VIDEO_MIME_EXTENSIONS[normalized];
+    if (mapped) {
+      return mapped;
+    }
+  }
+  return '.mp4';
+}
+
 /**
  * Process a batch of Telegram updates for a target chat ID.
- * Downloads incoming photos/voice notes, transcribes audio, and acknowledges callbacks.
+ * Downloads incoming photos/videos/voice notes, transcribes audio, and acknowledges callbacks.
  */
 export async function processUpdates({
   updates,
@@ -680,6 +716,7 @@ export async function processUpdates({
     let text = msg.text || msg.caption || '';
     let photoPath = '';
     let voicePath = '';
+    let videoPath = '';
     let isVoice = false;
     let transcriptionProvider = '';
 
@@ -749,7 +786,53 @@ export async function processUpdates({
       }
     }
 
-    if (text || photoPath || voicePath) {
+    const videoObj =
+      msg.video ||
+      msg.video_note ||
+      (msg.document?.mime_type?.startsWith('video/') ? msg.document : undefined);
+
+    if (videoObj?.file_id) {
+      const videoFileName = 'file_name' in videoObj ? videoObj.file_name : undefined;
+      const videoMimeType = 'mime_type' in videoObj ? videoObj.mime_type : undefined;
+
+      if (
+        typeof videoObj.file_size === 'number' &&
+        videoObj.file_size > TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES
+      ) {
+        const sizeMb = (videoObj.file_size / (1024 * 1024)).toFixed(1);
+        const meta = videoFileName ? `"${videoFileName}", ${sizeMb} MB` : `${sizeMb} MB`;
+        const note = `[Video not downloaded (${meta}): exceeds Telegram Bot API 20 MB download limit]`;
+        stderr?.write(
+          `Warning: skipped video download for update ${u.update_id} (${meta}): exceeds Telegram Bot API 20 MB download limit\n`,
+        );
+        text = text ? `${text}\n${note}` : note;
+      } else {
+        try {
+          const fallbackExt = resolveVideoFallbackExt(videoFileName, videoMimeType);
+          videoPath = await client.downloadFile({
+            fileId: videoObj.file_id,
+            destDir: inboxDir,
+            fileNamePrefix: `tg_${u.update_id}`,
+            fallbackExt,
+          });
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (/file is too big/i.test(errMsg)) {
+            const note = '[Video not downloaded: exceeds Telegram Bot API 20 MB download limit]';
+            stderr?.write(
+              `Warning: video too large to download for update ${u.update_id}: ${errMsg}\n`,
+            );
+            text = text ? `${text}\n${note}` : note;
+          } else {
+            stderr?.write(
+              `Warning: failed to download video for update ${u.update_id}: ${errMsg}\n`,
+            );
+          }
+        }
+      }
+    }
+
+    if (text || photoPath || voicePath || videoPath) {
       const replyTo = extractReplyContext(msg);
       events.push({
         type: 'message',
@@ -760,6 +843,7 @@ export async function processUpdates({
         ...(text ? { text } : {}),
         ...(photoPath ? { photoPath } : {}),
         ...(voicePath ? { voicePath } : {}),
+        ...(videoPath ? { videoPath } : {}),
         ...(transcriptionProvider ? { transcriptionProvider } : {}),
         ...(replyTo ? { replyTo } : {}),
       });
@@ -840,6 +924,15 @@ export async function runCli(
     typingController,
   }: RunCliOptions = {},
 ): Promise<number> {
+  if (argv[0] === 'daemon') {
+    return runDaemonCli(argv.slice(1), {
+      cwd,
+      env: baseEnv,
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stderr: stderr as unknown as NodeJS.WritableStream,
+    });
+  }
+
   const opts = parseArgs(argv);
 
   if (opts.help) {
